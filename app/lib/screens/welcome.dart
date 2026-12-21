@@ -1,6 +1,8 @@
+import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../api.dart';
 import '../store.dart';
 
 class _Card extends StatelessWidget {
@@ -49,6 +51,7 @@ class SignInScreen extends StatefulWidget {
 }
 
 class _SignInScreenState extends State<SignInScreen> {
+  final _server = TextEditingController(text: apiBase);
   final _name = TextEditingController();
   final _email = TextEditingController();
   final _password = TextEditingController();
@@ -56,6 +59,7 @@ class _SignInScreenState extends State<SignInScreen> {
 
   @override
   void dispose() {
+    _server.dispose();
     _name.dispose();
     _email.dispose();
     _password.dispose();
@@ -66,11 +70,12 @@ class _SignInScreenState extends State<SignInScreen> {
     if (_busy) return;
     setState(() => _busy = true);
     final s = context.read<Store>();
-    await s.attempt(
-      () => _registering
+    await s.attempt(() async {
+      if (!kIsWeb) await s.setServer(_server.text);
+      await (_registering
           ? s.register(_name.text, _email.text, _password.text)
-          : s.login(_email.text, _password.text),
-    );
+          : s.login(_email.text, _password.text));
+    });
     if (mounted) setState(() => _busy = false);
   }
 
@@ -79,6 +84,17 @@ class _SignInScreenState extends State<SignInScreen> {
     title: '마루',
     subtitle: _registering ? '계정을 만들고 팀과 대화를 시작하세요.' : '다시 만나 반갑습니다.',
     children: [
+      if (!kIsWeb)
+        TextField(
+          controller: _server,
+          textInputAction: TextInputAction.next,
+          keyboardType: TextInputType.url,
+          autocorrect: false,
+          decoration: const InputDecoration(
+            labelText: '서버 주소',
+            hintText: 'https://chat.example.com',
+          ),
+        ),
       if (_registering)
         TextField(
           controller: _name,

@@ -1,0 +1,51 @@
+name: Build apps
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: web, os: ubuntu-latest, args: web, output: build/web }
+          - { target: android, os: ubuntu-latest, args: apk, output: build/app/outputs/flutter-apk/app-release.apk }
+          - { target: linux, os: ubuntu-latest, args: linux, output: build/linux/x64/release/bundle }
+          - { target: windows, os: windows-latest, args: windows, output: build/windows/x64/runner/Release }
+          - { target: macos, os: macos-latest, args: macos, output: build/macos/Build/Products/Release }
+          - { target: ios, os: macos-latest, args: ios --no-codesign, output: build/ios/iphoneos }
+    defaults:
+      run:
+        shell: bash
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+      - name: Linux build tools
+        if: matrix.target == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libgtk-3-dev
+      - uses: actions/setup-java@v4
+        if: matrix.target == 'android'
+        with: { distribution: temurin, java-version: "17" }
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter "$RUNNER_TEMP/flutter"
+          if [ "$RUNNER_OS" = Windows ]; then cygpath -w "$RUNNER_TEMP/flutter/bin"; else echo "$RUNNER_TEMP/flutter/bin"; fi >> "$GITHUB_PATH"
+      - run: flutter test
+      - run: flutter build ${{ matrix.args }}
+      # tar keeps the executable bits and symlinks that the artifact zip drops.
+      - name: Pack
+        run: tar -czf "$GITHUB_WORKSPACE/maru-${{ matrix.target }}.tar.gz" -C "$(dirname '${{ matrix.output }}')" "$(basename '${{ matrix.output }}')"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: maru-${{ matrix.target }}
+          path: maru-${{ matrix.target }}.tar.gz
+          if-no-files-found: error

@@ -44,6 +44,21 @@ flutter run -d chrome          # 또는 연결된 기기
 `--dart-define=API_URL=https://...`로 지정합니다(Android 에뮬레이터는 `http://10.0.2.2:8080`).
 웹 릴리스 빌드는 자신을 제공한 주소의 `/api`, `/ws`를 사용합니다.
 
+## 설치형 앱 빌드
+
+설치형 앱은 로그인 화면에서 서버 주소를 입력합니다. `--dart-define=API_URL=...`로 기본값을 넣을 수 있습니다.
+
+| 대상 | 명령 | 빌드할 컴퓨터 |
+| --- | --- | --- |
+| Android | `flutter build apk` | 아무 OS |
+| iOS | `flutter build ipa` | Mac + Apple 개발자 계정 |
+| macOS | `flutter build macos` | Mac |
+| Windows | `flutter build windows` | Windows |
+| Linux | `flutter build linux` | Linux (`libgtk-3-dev`, `ninja-build`, `clang`, `cmake`) |
+
+GitHub의 Actions 탭에서 `Build apps`를 실행하면 모든 플랫폼을 빌드해 결과물을 내려받을 수 있습니다.
+스토어 배포용 서명은 설정되어 있지 않습니다.
+
 ## 테스트
 
 ```bash

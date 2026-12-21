@@ -64,6 +64,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> boot() async {
     WidgetsBinding.instance.addObserver(this);
     final prefs = await SharedPreferences.getInstance();
+    if (!kIsWeb) apiBase = prefs.getString('server') ?? apiBase;
     api.token = prefs.getString('token');
     if (api.token != null) {
       try {
@@ -76,6 +77,14 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     }
     booting = false;
     notifyListeners();
+  }
+
+  /// Points an installed app at a server. The web app always uses the one that served it.
+  Future<void> setServer(String input) async {
+    final server = parseServer(input);
+    if (server == null) throw ApiException(0, '서버 주소가 올바르지 않습니다');
+    apiBase = server;
+    await (await SharedPreferences.getInstance()).setString('server', server);
   }
 
   Future<void> login(String email, String password) =>

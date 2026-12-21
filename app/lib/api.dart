@@ -10,12 +10,25 @@ import 'models.dart';
 
 const _configured = String.fromEnvironment('API_URL');
 
-/// `--dart-define=API_URL=...` wins; a release web build talks to the origin that served it.
-final apiBase = _configured.isNotEmpty
+/// Installed apps can change this on the sign-in screen; see [parseServer].
+/// `--dart-define=API_URL=...` sets the default; a release web build talks to the origin that served it.
+String apiBase = _configured.isNotEmpty
     ? _configured
     : kIsWeb && kReleaseMode
     ? Uri.base.origin
     : 'http://localhost:8080';
+
+/// "chat.example.com/" -> "https://chat.example.com"; null when it is not a usable address.
+String? parseServer(String input) {
+  final text = input.trim();
+  final uri = Uri.tryParse(text.contains('://') ? text : 'https://$text');
+  if (uri == null ||
+      uri.host.isEmpty ||
+      !uri.isScheme('http') && !uri.isScheme('https')) {
+    return null;
+  }
+  return uri.origin;
+}
 
 class ApiException implements Exception {
   ApiException(this.status, this.message);
