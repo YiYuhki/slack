@@ -34,7 +34,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y clang cmake ninja-build libgtk-3-dev
       - uses: actions/setup-java@v4
         if: matrix.target == 'android'
-        with: { distribution: temurin, java-version: "17" }
+        with: { distribution: temurin, java-version: "21" }
       - name: Install Flutter
         run: |
           git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter "$RUNNER_TEMP/flutter"

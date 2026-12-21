@@ -81,7 +81,7 @@ flutter run -d chrome          # 또는 연결된 기기
 
 | 대상 | 명령 | 빌드할 컴퓨터 |
 | --- | --- | --- |
-| Android | `flutter build apk` | 아무 OS |
+| Android | `flutter build apk` | 아무 OS (JDK 21) |
 | iOS | `flutter build ipa` | Mac + Apple 개발자 계정 |
 | macOS | `flutter build macos` | Mac |
 | Windows | `flutter build windows` | Windows |
