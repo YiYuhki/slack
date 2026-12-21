@@ -1,10 +1,12 @@
-import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../store.dart';
+import 'admin.dart';
 import 'common.dart';
 import 'dialogs.dart';
+import 'search.dart';
+import 'settings.dart';
 
 class TopBar extends StatefulWidget {
   const TopBar({super.key});
@@ -46,13 +48,30 @@ class _TopBarState extends State<TopBar> {
                   child: Text(w.name),
                 ),
               const PopupMenuDivider(),
+              PopupMenuItem(value: () => copyInvite(s), child: const Text('초대 코드 복사')),
               PopupMenuItem(
-                value: () async {
-                  await Clipboard.setData(ClipboardData(text: s.workspace!.inviteCode));
-                  s.notices.add('초대 코드를 복사했습니다: ${s.workspace!.inviteCode}');
-                },
-                child: const Text('초대 코드 복사'),
+                value: () => showWorkspaceMembers(context),
+                child: const Text('멤버'),
               ),
+              PopupMenuItem(
+                value: () => showEmojiManager(context),
+                child: const Text('커스텀 이모지'),
+              ),
+              if (s.isAdmin) ...[
+                PopupMenuItem(
+                  value: () => showRename(context),
+                  child: const Text('이름 변경'),
+                ),
+                PopupMenuItem(
+                  value: () => confirmRotateInvite(context),
+                  child: const Text('초대 코드 새로 만들기'),
+                ),
+              ],
+              PopupMenuItem(
+                value: () => confirmLeaveWorkspace(context),
+                child: const Text('워크스페이스 나가기'),
+              ),
+              const PopupMenuDivider(),
               PopupMenuItem(
                 value: () => showAddWorkspace(context),
                 child: const Text('워크스페이스 추가'),
@@ -87,12 +106,19 @@ class _TopBarState extends State<TopBar> {
                   controller: _search,
                   textInputAction: TextInputAction.search,
                   onSubmitted: (q) {
-                    if (q.trim().isNotEmpty) s.openFeed(FeedKind.search, query: q.trim());
+                    if (q.trim().isEmpty) return;
+                    s.openFeed(FeedKind.search, search: SearchQuery(text: q.trim()));
                   },
                   decoration: InputDecoration(
                     isDense: true,
                     hintText: '메시지 검색',
                     prefixIcon: const Icon(Icons.search, size: 18),
+                    suffixIcon: IconButton(
+                      tooltip: '상세 검색',
+                      iconSize: 18,
+                      onPressed: () => showSearchFilters(context, _search.text),
+                      icon: const Icon(Icons.tune),
+                    ),
                     filled: true,
                     fillColor: t.colorScheme.surface,
                     border: OutlineInputBorder(
@@ -118,6 +144,18 @@ class _TopBarState extends State<TopBar> {
               PopupMenuItem(
                 value: () => showProfileEditor(context),
                 child: const Text('프로필 및 상태'),
+              ),
+              PopupMenuItem(
+                value: () => showAvatarEditor(context),
+                child: const Text('프로필 사진'),
+              ),
+              PopupMenuItem(
+                value: () => showNotificationSettings(context),
+                child: const Text('알림 설정'),
+              ),
+              PopupMenuItem(
+                value: () => showPasswordEditor(context),
+                child: const Text('비밀번호 변경'),
               ),
               PopupMenuItem(value: s.logout, child: const Text('로그아웃')),
             ],

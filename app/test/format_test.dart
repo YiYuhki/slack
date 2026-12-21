@@ -28,6 +28,10 @@ void main() {
     expect(render('```\na\n b\n```'), 'a\n b[codeBlock]');
     expect(render('(https://a.kr/b_c_d).'), '([]|https://a.kr/b_c_d[link]|).[]');
     expect(render('<@$id>님 <!channel>'), '@철수[mention]|님 []|@채널[mention]');
+    String custom(String body) =>
+        parseMarkup(body, (_) => '', const {}, {'곰', '30'}).join('|');
+    expect(custom('안녕:곰: 10:30:15'), '안녕[]|곰[emoji]| 10:30:15[]');
+    expect(custom('*:곰:* :x:'), '곰[bold, emoji]| :x:[]');
   });
 
   test('mentions survive a round trip', () {

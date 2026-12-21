@@ -2,6 +2,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../format.dart';
 import '../models.dart';
@@ -9,6 +10,8 @@ import '../store.dart';
 import 'common.dart';
 import 'composer.dart';
 import 'dialogs.dart';
+import 'emoji_picker.dart';
+import 'later.dart';
 import 'message_body.dart';
 
 class MessageTile extends StatefulWidget {
@@ -54,15 +57,15 @@ class _MessageTileState extends State<MessageTile> {
         saved ? '저장 취소' : '저장',
         () => run(() => s.toggleSaved(m)),
       ),
+      (Icons.alarm_add, '나중에 알림', () => remindAbout(context, m)),
       (
         m.pinned ? Icons.push_pin : Icons.push_pin_outlined,
         m.pinned ? '고정 해제' : '채널에 고정',
         () => run(() => s.togglePin(m)),
       ),
       (Icons.copy, '텍스트 복사', () => Clipboard.setData(ClipboardData(text: s.plain(m)))),
-      if (s.isMe(m.userId))
-        (Icons.edit_outlined, '편집', () => setState(() => _editing = true)),
-      if (s.isMe(m.userId) || s.isOwner)
+      if (s.isMine(m)) (Icons.edit_outlined, '편집', () => setState(() => _editing = true)),
+      if (s.isMe(m.userId) || s.isAdmin)
         (
           Icons.delete_outline,
           '삭제',
@@ -107,7 +110,7 @@ class _MessageTileState extends State<MessageTile> {
         child: Text('삭제된 메시지입니다', style: t.textTheme.bodySmall),
       );
     }
-    final author = s.members[m.userId];
+    final author = m.botName == null ? s.members[m.userId] : null;
     final content = Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
@@ -128,11 +131,16 @@ class _MessageTileState extends State<MessageTile> {
             children: [
               Flexible(
                 child: Text(
-                  s.nameOf(m.userId),
+                  s.authorOf(m),
                   overflow: TextOverflow.ellipsis,
                   style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15),
                 ),
               ),
+              if (m.botName != null)
+                Text(
+                  '  봇',
+                  style: t.textTheme.labelSmall?.copyWith(color: scheme.primary),
+                ),
               if (author != null && author.statusEmoji.isNotEmpty)
                 Tooltip(
                   message: author.statusText,
@@ -152,6 +160,7 @@ class _MessageTileState extends State<MessageTile> {
         else if (m.body.isNotEmpty)
           MessageBody(m.body, edited: m.edited),
         for (final f in m.files) _AttachmentView(f, key: ValueKey(f.id)),
+        for (final p in m.previews) _PreviewCard(p),
         if (m.reactions.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(top: 4),
@@ -193,7 +202,11 @@ class _MessageTileState extends State<MessageTile> {
           clipBehavior: Clip.none,
           children: [
             Container(
-              color: _hover ? scheme.surfaceContainerLow.withValues(alpha: .6) : null,
+              color: s.highlighted == m.id
+                  ? scheme.tertiary.withValues(alpha: .13)
+                  : _hover
+                  ? scheme.surfaceContainerLow.withValues(alpha: .6)
+                  : null,
               padding: EdgeInsets.fromLTRB(14, widget.compact ? 2 : 8, 16, 2),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -208,7 +221,7 @@ class _MessageTileState extends State<MessageTile> {
                               style: t.textTheme.labelSmall,
                             ),
                           )
-                        : Align(alignment: Alignment.topLeft, child: Avatar(m.userId)),
+                        : Align(alignment: Alignment.topLeft, child: AuthorAvatar(m)),
                   ),
                   Expanded(child: content),
                 ],
@@ -269,7 +282,73 @@ class _ReactionChip extends StatelessWidget {
             border: Border.all(color: mine ? scheme.primary : scheme.outlineVariant),
             borderRadius: BorderRadius.circular(8),
           ),
-          child: Text('${reaction.emoji} ${reaction.userIds.length}'),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            spacing: 5,
+            children: [
+              EmojiView(reaction.emoji, size: 14),
+              Text('${reaction.userIds.length}'),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class AuthorAvatar extends StatelessWidget {
+  const AuthorAvatar(this.message, {super.key, this.size = 36});
+  final Message message;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    if (message.botName == null) return Avatar(message.userId, size: size);
+    final scheme = Theme.of(context).colorScheme;
+    return CircleAvatar(
+      radius: size / 2,
+      backgroundColor: scheme.primaryContainer,
+      child: Icon(Icons.smart_toy_outlined, size: size * .55, color: scheme.primary),
+    );
+  }
+}
+
+class _PreviewCard extends StatelessWidget {
+  const _PreviewCard(this.preview);
+  final Preview preview;
+
+  @override
+  Widget build(BuildContext context) {
+    final t = Theme.of(context);
+    return InkWell(
+      onTap: () =>
+          launchUrl(Uri.parse(preview.url), mode: LaunchMode.externalApplication),
+      child: Container(
+        margin: const EdgeInsets.only(top: 6),
+        padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
+        constraints: const BoxConstraints(maxWidth: 480),
+        decoration: BoxDecoration(
+          border: Border(left: BorderSide(color: t.colorScheme.primary, width: 3)),
+          color: t.colorScheme.surfaceContainerLow,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(preview.site, style: t.textTheme.labelSmall),
+            Text(
+              preview.title,
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(color: t.colorScheme.primary, fontWeight: FontWeight.w700),
+            ),
+            if (preview.description.isNotEmpty)
+              Text(
+                preview.description,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: t.textTheme.bodySmall,
+              ),
+          ],
         ),
       ),
     );
@@ -315,13 +394,15 @@ class _AttachmentView extends StatelessWidget {
       future: s.file(file.id),
       builder: (context, snap) {
         if (snap.hasError) return card;
-        // A fixed height keeps the list from jumping when the image arrives.
+        // Reserving the most it can take keeps the list from jumping when a photo arrives.
         return Container(
-          height: 220,
+          constraints: const BoxConstraints(maxHeight: 220),
           margin: const EdgeInsets.only(top: 6),
-          alignment: Alignment.centerLeft,
           child: !snap.hasData
-              ? const CircularProgressIndicator()
+              ? const SizedBox(
+                  height: 220,
+                  child: Center(widthFactor: 1, child: CircularProgressIndicator()),
+                )
               : Tooltip(
                   message: '${file.name} (${file.sizeLabel})',
                   child: InkWell(

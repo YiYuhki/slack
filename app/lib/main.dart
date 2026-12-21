@@ -40,6 +40,9 @@ class _MaruAppState extends State<MaruApp> {
     child: MaterialApp(
       title: '마루',
       debugShowCheckedModeBanner: false,
+      locale: const Locale('ko'),
+      supportedLocales: const [Locale('ko')],
+      localizationsDelegates: GlobalMaterialLocalizations.delegates,
       scaffoldMessengerKey: _messenger,
       theme: maruTheme(Brightness.light),
       darkTheme: maruTheme(Brightness.dark),

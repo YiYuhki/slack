@@ -5,7 +5,7 @@ import 'package:intl/intl.dart';
 
 import 'models.dart';
 
-enum Style { bold, italic, strike, code, codeBlock, link, mention }
+enum Style { bold, italic, strike, code, codeBlock, link, mention, emoji }
 
 class Segment {
   Segment(this.text, [this.styles = const {}, this.userId]);
@@ -31,23 +31,26 @@ final _token = RegExp(
   r'])'
   r'|(?<![\w*])\*(?!\s)([^*\n]+?)(?<!\s)\*(?![\w*])' // 6: bold
   r'|(?<![\w_])_(?!\s)([^_\n]+?)(?<!\s)_(?![\w_])' // 7: italic
-  r'|(?<![\w~])~(?!\s)([^~\n]+?)(?<!\s)~(?![\w~])', // 8: strike
+  r'|(?<![\w~])~(?!\s)([^~\n]+?)(?<!\s)~(?![\w~])' // 8: strike
+  r'|(?<![\w:]):([a-z0-9_\-가-힣]{1,32}):(?!\w)', // 9: custom emoji
 );
 
 List<Segment> parseMarkup(
   String body,
   String Function(String userId) nameOf, [
   Set<Style> outer = const {},
+  Set<String> emoji = const {},
 ]) {
   final out = <Segment>[];
   var last = 0;
   for (final m in _token.allMatches(body)) {
+    if (m[9] != null && !emoji.contains(m[9])) continue; // ordinary text
     if (m.start > last) out.add(Segment(body.substring(last, m.start), outer));
     last = m.end;
     void add(String text, Style style, [String? userId]) =>
         out.add(Segment(text, {...outer, style}, userId));
     void nest(String inner, Style style) =>
-        out.addAll(parseMarkup(inner, nameOf, {...outer, style}));
+        out.addAll(parseMarkup(inner, nameOf, {...outer, style}, emoji));
     if (m[1] case final s?) {
       add(s, Style.codeBlock);
     } else if (m[2] case final s?) {
@@ -64,6 +67,8 @@ List<Segment> parseMarkup(
       nest(s, Style.italic);
     } else if (m[8] case final s?) {
       nest(s, Style.strike);
+    } else if (m[9] case final s?) {
+      add(s, Style.emoji);
     }
   }
   if (last < body.length) out.add(Segment(body.substring(last), outer));

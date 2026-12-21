@@ -4,70 +4,114 @@ import 'package:provider/provider.dart';
 import '../format.dart';
 import '../models.dart';
 import '../store.dart';
+import 'admin.dart';
 import 'common.dart';
 import 'composer.dart';
 import 'dialogs.dart';
+import 'file_drop.dart';
 import 'message_tile.dart';
 
-class Conversation extends StatelessWidget {
+class Conversation extends StatefulWidget {
   const Conversation({super.key, required this.channel, required this.wide});
   final Channel channel;
   final bool wide;
 
   @override
+  State<Conversation> createState() => _ConversationState();
+}
+
+class _ConversationState extends State<Conversation> {
+  final _composer = GlobalKey<ComposerState>();
+
+  @override
   Widget build(BuildContext context) {
     final s = context.watch<Store>();
-    final c = channel;
+    final c = widget.channel;
     final title = s.titleOf(c);
-    return Column(
-      children: [
-        PaneHeader(
-          onBack: wide ? null : s.goHome,
-          title: Text(c.isDm ? title : '${c.isPrivate ? '🔒' : '#'} $title'),
-          subtitle: c.topic,
-          actions: [
-            IconButton(
-              tooltip: c.starred ? '즐겨찾기 해제' : '즐겨찾기',
-              onPressed: () => s.attempt(() => s.toggleStar(c)),
-              icon: Icon(
-                c.starred ? Icons.star : Icons.star_border,
-                color: c.starred ? Theme.of(context).colorScheme.tertiary : null,
-              ),
-            ),
-            IconButton(
-              tooltip: '멤버',
-              onPressed: () => showChannelMembers(context, c),
-              icon: const Icon(Icons.people_outline),
-            ),
-            PopupMenuButton<VoidCallback>(
-              tooltip: '더보기',
-              onSelected: (run) => run(),
-              itemBuilder: (_) => [
-                PopupMenuItem(
-                  value: () => s.openFeed(FeedKind.pins),
-                  child: const Text('고정된 메시지'),
+    final callers = c.callUserIds;
+    final inThisCall = s.call.channel?.id == c.id;
+    return FileDrop(
+      onFiles: (files) => _composer.currentState?.addFiles(files),
+      child: Column(
+        children: [
+          PaneHeader(
+            onBack: widget.wide ? null : s.goHome,
+            title: Text(c.isDm ? title : '${c.isPrivate ? '🔒' : '#'} $title'),
+            subtitle: c.topic,
+            actions: [
+              if (s.config.calls && !inThisCall)
+                IconButton(
+                  tooltip: callers.isEmpty ? '통화 시작' : '통화 참여',
+                  onPressed: () => s.call.join(c),
+                  icon: const Icon(Icons.call_outlined),
                 ),
-                if (!c.isDm)
+              IconButton(
+                tooltip: c.starred ? '즐겨찾기 해제' : '즐겨찾기',
+                onPressed: () => s.attempt(() => s.toggleStar(c)),
+                icon: Icon(
+                  c.starred ? Icons.star : Icons.star_border,
+                  color: c.starred ? Theme.of(context).colorScheme.tertiary : null,
+                ),
+              ),
+              IconButton(
+                tooltip: '멤버',
+                onPressed: () => showChannelMembers(context, c),
+                icon: const Icon(Icons.people_outline),
+              ),
+              PopupMenuButton<VoidCallback>(
+                tooltip: '더보기',
+                onSelected: (run) => run(),
+                itemBuilder: (_) => [
+                  for (final (level, label) in [
+                    ('all', '모든 메시지 알림'),
+                    if (!c.isDm) ('mentions', '멘션만 알림'),
+                    ('none', '알림 끄기'),
+                  ])
+                    CheckedPopupMenuItem(
+                      // A direct message always counts as a mention.
+                      checked:
+                          c.notify == level ||
+                          c.isDm && level == 'all' && c.notify == 'mentions',
+                      value: () => s.attempt(() => s.setNotify(c, level)),
+                      child: Text(label),
+                    ),
+                  const PopupMenuDivider(),
                   PopupMenuItem(
-                    value: () => showChannelEditor(context, c),
-                    child: const Text('채널 정보 수정'),
+                    value: () => s.openFeed(FeedKind.pins),
+                    child: const Text('고정된 메시지'),
                   ),
-                if (!c.isDm && !c.isDefault)
-                  PopupMenuItem(
-                    value: () async {
-                      if (await confirm(context, '#$title 채널에서 나갈까요?', '나가기')) {
-                        s.attempt(() => s.leaveChannel(c));
-                      }
-                    },
-                    child: const Text('채널 나가기'),
-                  ),
-              ],
-            ),
-          ],
-        ),
-        Expanded(child: _Messages(channel: c)),
-        Composer(channelId: c.id, hint: '${c.isDm ? title : '#$title'}에 메시지 보내기'),
-      ],
+                  if (!c.isDm)
+                    PopupMenuItem(
+                      value: () => showWebhooks(context, c),
+                      child: const Text('연동 (웹훅)'),
+                    ),
+                  if (!c.isDm)
+                    PopupMenuItem(
+                      value: () => showChannelEditor(context, c),
+                      child: const Text('채널 정보 수정'),
+                    ),
+                  if (!c.isDm && !c.isDefault)
+                    PopupMenuItem(
+                      value: () async {
+                        if (await confirm(context, '#$title 채널에서 나갈까요?', '나가기')) {
+                          s.attempt(() => s.leaveChannel(c));
+                        }
+                      },
+                      child: const Text('채널 나가기'),
+                    ),
+                ],
+              ),
+            ],
+          ),
+          if (callers.isNotEmpty && !inThisCall && s.config.calls) _OngoingCall(c),
+          Expanded(child: _Messages(channel: c)),
+          Composer(
+            key: _composer,
+            channelId: c.id,
+            hint: '${c.isDm ? title : '#$title'}에 메시지 보내기',
+          ),
+        ],
+      ),
     );
   }
 }
@@ -90,50 +134,116 @@ class _Messages extends StatelessWidget {
               .where((m) => m.createdAt.isAfter(unreadFrom) && !s.isMe(m.userId))
               .firstOrNull
               ?.id;
-    return NotificationListener<ScrollMetricsNotification>(
-      onNotification: (n) {
-        // Also fires on first layout, so a short first page keeps loading until it fills.
-        if (n.metrics.extentAfter < 400) s.loadOlder(channel.id);
-        return false;
-      },
-      child: NotificationListener<ScrollUpdateNotification>(
-        onNotification: (n) {
-          if (n.metrics.extentAfter < 400) s.loadOlder(channel.id);
-          return false;
-        },
-        child: ListView.builder(
-          reverse: true,
-          padding: const EdgeInsets.only(top: 40, bottom: 8),
-          itemCount: items.length + 1,
-          findChildIndexCallback: (key) {
-            final id = (key as ValueKey<String>).value;
-            final i = items.indexWhere((m) => m.id == id);
-            return i < 0 ? null : items.length - 1 - i;
-          },
-          itemBuilder: (context, i) {
-            if (i == items.length) return _Start(channel, complete: h.complete);
-            final index = items.length - 1 - i;
-            final m = items[index];
-            final prev = index > 0 ? items[index - 1] : null;
-            final newDay = prev == null || !sameDay(prev.createdAt, m.createdAt);
-            final compact =
-                !newDay &&
-                m.id != firstUnread &&
-                !prev.deleted &&
-                prev.userId == m.userId &&
-                m.parentId == null &&
-                m.createdAt.difference(prev.createdAt).inMinutes < 5;
-            return Column(
-              key: ValueKey(m.id),
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (newDay) _Line(dayLabel(m.createdAt)),
-                if (m.id == firstUnread) const _Line('새 메시지', highlight: true),
-                MessageTile(m, compact: compact),
+    Widget tile(int index) {
+      final m = items[index];
+      final prev = index > 0 ? items[index - 1] : null;
+      final newDay = prev == null || !sameDay(prev.createdAt, m.createdAt);
+      final compact =
+          !newDay &&
+          m.id != firstUnread &&
+          !prev.deleted &&
+          prev.userId == m.userId &&
+          prev.botName == m.botName &&
+          m.parentId == null &&
+          m.createdAt.difference(prev.createdAt).inMinutes < 5;
+      return Column(
+        key: ValueKey(m.id),
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (newDay) _Line(dayLabel(m.createdAt)),
+          if (m.id == firstUnread) const _Line('새 메시지', highlight: true),
+          MessageTile(m, compact: compact),
+        ],
+      );
+    }
+
+    // The scroll view grows upwards from its centre: older messages above it, and below it
+    // whatever is newer than the message jumped to. Neither moves what is being read.
+    final at = h.anchor == null ? -1 : items.indexWhere((m) => m.id == h.anchor);
+    final split = at < 0 ? items.length : at + 1;
+    const centre = ValueKey('centre');
+    bool load(ScrollMetrics metrics) {
+      if (metrics.extentAfter < 400) s.loadOlder(channel.id);
+      if (metrics.extentBefore < 400) s.loadNewer(channel.id);
+      return false;
+    }
+
+    return Stack(
+      children: [
+        // Metrics also change on first layout, so a short first page loads until it fills.
+        NotificationListener<ScrollMetricsNotification>(
+          onNotification: (n) => load(n.metrics),
+          child: NotificationListener<ScrollUpdateNotification>(
+            onNotification: (n) => load(n.metrics),
+            child: CustomScrollView(
+              key: ValueKey(h.anchor),
+              reverse: true,
+              center: centre,
+              anchor: at < 0 ? 0 : .3,
+              slivers: [
+                SliverList.builder(
+                  itemCount: items.length - split,
+                  itemBuilder: (_, i) => tile(split + i),
+                ),
+                SliverPadding(
+                  key: centre,
+                  padding: EdgeInsets.only(bottom: at < 0 ? 8 : 0),
+                  sliver: SliverList.builder(
+                    itemCount: split,
+                    findChildIndexCallback: (key) {
+                      final id = (key as ValueKey<String>).value;
+                      final i = items.indexWhere((m) => m.id == id);
+                      return i < 0 || i >= split ? null : split - 1 - i;
+                    },
+                    itemBuilder: (_, i) => tile(split - 1 - i),
+                  ),
+                ),
+                SliverToBoxAdapter(child: _Start(channel, complete: h.atStart)),
               ],
-            );
-          },
+            ),
+          ),
         ),
+        if (h.anchor != null)
+          Positioned(
+            bottom: 12,
+            left: 0,
+            right: 0,
+            child: Center(
+              child: FilledButton.icon(
+                onPressed: () => s.showLatest(channel.id),
+                icon: const Icon(Icons.arrow_downward, size: 16),
+                label: const Text('최신 메시지로'),
+              ),
+            ),
+          ),
+      ],
+    );
+  }
+}
+
+class _OngoingCall extends StatelessWidget {
+  const _OngoingCall(this.channel);
+  final Channel channel;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = context.read<Store>();
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      color: scheme.primaryContainer,
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
+      child: Row(
+        spacing: 10,
+        children: [
+          Icon(Icons.call, size: 18, color: scheme.primary),
+          Expanded(
+            child: Text(
+              '통화 중: ${channel.callUserIds.map(s.nameOf).join(', ')}',
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+          FilledButton(onPressed: () => s.call.join(channel), child: const Text('참여')),
+        ],
       ),
     );
   }

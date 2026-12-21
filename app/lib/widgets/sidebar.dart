@@ -5,6 +5,7 @@ import '../models.dart';
 import '../store.dart';
 import 'common.dart';
 import 'dialogs.dart';
+import 'later.dart';
 
 class Sidebar extends StatelessWidget {
   const Sidebar({super.key});
@@ -29,6 +30,12 @@ class Sidebar extends StatelessWidget {
           feed(FeedKind.threads, Icons.forum_outlined, '스레드'),
           feed(FeedKind.mentions, Icons.alternate_email, '나를 멘션'),
           feed(FeedKind.saved, Icons.bookmark_border, '저장한 메시지'),
+          _Row(
+            icon: const Icon(Icons.schedule, size: 18),
+            label: '예약 및 리마인더',
+            selected: false,
+            onTap: () => showLater(context),
+          ),
           if (starred.isNotEmpty) const _Heading('즐겨찾기'),
           for (final c in starred) _ChannelRow(c),
           _Heading(
@@ -111,7 +118,9 @@ class _ChannelRow extends StatelessWidget {
       label: s.titleOf(channel),
       trailing: others.length == 1 ? s.members[others.first]?.statusEmoji : null,
       selected: s.channelId == channel.id,
-      unread: channel.unread > 0 || channel.mentions > 0,
+      unread: !channel.muted && (channel.unread > 0 || channel.mentions > 0),
+      muted: channel.muted,
+      inCall: channel.callUserIds.isNotEmpty,
       badge: channel.badge,
       onTap: () => s.openChannel(channel.id),
     );
@@ -126,19 +135,23 @@ class _Row extends StatelessWidget {
     required this.onTap,
     this.trailing,
     this.unread = false,
+    this.muted = false,
+    this.inCall = false,
     this.badge = 0,
   });
   final Widget icon;
   final String label;
   final String? trailing;
-  final bool selected, unread;
+  final bool selected, unread, muted, inCall;
   final int badge;
   final VoidCallback onTap;
 
   @override
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
-    final color = selected ? scheme.onPrimaryContainer : scheme.onSurface;
+    final color = selected
+        ? scheme.onPrimaryContainer
+        : scheme.onSurface.withValues(alpha: muted ? .5 : 1);
     return Material(
       color: selected ? scheme.primaryContainer : Colors.transparent,
       borderRadius: BorderRadius.circular(8),
@@ -151,19 +164,30 @@ class _Row extends StatelessWidget {
             children: [
               SizedBox(width: 22, child: Center(child: icon)),
               const SizedBox(width: 8),
-              Flexible(
-                child: Text(
-                  label,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    color: color,
-                    fontWeight: unread ? FontWeight.w800 : FontWeight.w400,
-                  ),
+              Expanded(
+                child: Row(
+                  children: [
+                    Flexible(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          color: color,
+                          fontWeight: unread ? FontWeight.w800 : FontWeight.w400,
+                        ),
+                      ),
+                    ),
+                    if (trailing != null && trailing!.isNotEmpty) Text(' $trailing'),
+                  ],
                 ),
               ),
-              if (trailing != null && trailing!.isNotEmpty) Text(' $trailing'),
-              const Spacer(),
+              if (inCall)
+                Tooltip(
+                  message: '통화 중',
+                  child: Icon(Icons.call, size: 15, color: scheme.primary),
+                ),
+              if (muted) Icon(Icons.notifications_off_outlined, size: 15, color: color),
               if (badge > 0)
                 Badge(
                   backgroundColor: scheme.tertiary,

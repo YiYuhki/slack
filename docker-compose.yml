@@ -19,8 +19,19 @@ services:
     environment:
       DATABASE_URL: postgres://maru:${POSTGRES_PASSWORD}@db:5432/maru
       JWT_SECRET: ${JWT_SECRET:?copy .env.example to .env first}
+      PUBLIC_URL: ${PUBLIC_URL:-http://localhost:3000}
+      TRUST_PROXY: "1" # nginx in the web container sets X-Real-IP
+      SMTP_URL: ${SMTP_URL:-}
+      MAIL_FROM: ${MAIL_FROM:-}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      FCM_SERVICE_ACCOUNT: ${FCM_SERVICE_ACCOUNT:-}
+      LIVEKIT_URL: ${LIVEKIT_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
     volumes:
       - uploads:/data/uploads
+      - ./secrets:/secrets:ro
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:
@@ -33,6 +44,24 @@ services:
       - "3000:80"
     depends_on:
       - backend
+
+  # Media server for calls: docker compose --profile calls up
+  livekit:
+    image: livekit/livekit-server:v1.9.4
+    profiles: [calls]
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: ${LIVEKIT_EXTERNAL_IP:-false}
+        keys:
+          ${LIVEKIT_API_KEY:-unset}: ${LIVEKIT_API_SECRET:-unset}
+    ports:
+      - "7880:7880"
+      - "7881:7881"
+      - "7882:7882/udp"
 
 volumes:
   db:

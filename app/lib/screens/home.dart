@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../store.dart';
+import '../widgets/call_view.dart';
 import '../widgets/conversation.dart';
 import '../widgets/dialogs.dart';
 import '../widgets/feed_view.dart';
@@ -29,7 +30,10 @@ class HomeScreen extends StatelessWidget {
       });
     }
 
-    final main = s.feed != null
+    final calling = s.call.active && s.call.expanded;
+    final main = calling
+        ? const CallView()
+        : s.feed != null
         ? FeedView(feed: s.feed!, wide: wide)
         : s.channel != null
         ? Conversation(key: ValueKey(s.channelId), channel: s.channel!, wide: wide)
@@ -61,6 +65,8 @@ class HomeScreen extends StatelessWidget {
           ),
         ],
       );
+    } else if (calling) {
+      body = main;
     } else if (nothingOpen) {
       body = const Column(
         children: [
@@ -85,7 +91,16 @@ class HomeScreen extends StatelessWidget {
         },
         child: Focus(
           autofocus: true,
-          child: Scaffold(body: SafeArea(child: body)),
+          child: Scaffold(
+            body: SafeArea(
+              child: Column(
+                children: [
+                  Expanded(child: body),
+                  const CallBar(),
+                ],
+              ),
+            ),
+          ),
         ),
       ),
     );

@@ -12,9 +12,16 @@ class Me {
       email = j['email'],
       displayName = j['display_name'],
       statusEmoji = j['status_emoji'],
-      statusText = j['status_text'];
+      statusText = j['status_text'],
+      quietStart = j['quiet_start'],
+      quietEnd = j['quiet_end'],
+      snoozeUntil = _date(j['snooze_until']);
 
   final String id, email, displayName, statusEmoji, statusText;
+
+  /// Daily quiet hours, in local minutes since midnight.
+  final int? quietStart, quietEnd;
+  final DateTime? snoozeUntil;
 }
 
 class Workspace {
@@ -32,15 +39,21 @@ class Member {
       name = j['display_name'],
       email = j['email'],
       color = j['avatar_color'],
+      avatarFile = j['avatar_file'],
       statusEmoji = j['status_emoji'],
       statusText = j['status_text'],
-      isOwner = j['role'] == 'owner',
+      role = j['role'],
       online = j['online'];
 
   final String id, name, email, statusEmoji, statusText;
   final int color;
-  final bool isOwner;
+  final String? avatarFile;
+
+  /// `owner`, `admin` or `member`.
+  final String role;
   bool online;
+
+  bool get isAdmin => role != 'member';
 }
 
 class Channel {
@@ -51,6 +64,8 @@ class Channel {
       topic = j['topic'],
       isDefault = j['is_default'],
       starred = j['starred'],
+      notify = j['notify'],
+      callUserIds = List<String>.from(j['call_user_ids']),
       lastReadAt = _date(j['last_read_at'])!,
       unread = j['unread_count'],
       mentions = j['mention_count'],
@@ -60,6 +75,10 @@ class Channel {
   final String? name;
   final bool isDefault, starred;
   final List<String> dmUserIds;
+
+  /// `all`, `mentions` or `none`.
+  final String notify;
+  List<String> callUserIds;
   DateTime lastReadAt;
   int unread, mentions;
 
@@ -67,7 +86,12 @@ class Channel {
   bool get isPrivate => kind == 'private';
 
   /// How many unread items deserve a numbered badge.
-  int get badge => isDm ? unread : mentions;
+  int get badge => muted
+      ? 0
+      : isDm
+      ? unread
+      : mentions;
+  bool get muted => notify == 'none';
 }
 
 class PublicChannel {
@@ -110,6 +134,72 @@ class Attachment {
       : '${(size / 1024 / 1024).toStringAsFixed(1)} MB';
 }
 
+class Preview {
+  Preview.fromJson(Json j)
+    : url = j['url'],
+      site = j['site'],
+      title = j['title'],
+      description = j['description'];
+
+  final String url, site, title, description;
+}
+
+class Scheduled {
+  Scheduled.fromJson(Json j)
+    : id = j['id'],
+      channelId = j['channel_id'],
+      body = j['body'],
+      sendAt = _date(j['send_at'])!;
+
+  final String id, channelId, body;
+  final DateTime sendAt;
+}
+
+class Reminder {
+  Reminder.fromJson(Json j)
+    : id = j['id'],
+      channelId = j['channel_id'],
+      messageId = j['message_id'],
+      body = j['body'],
+      remindAt = _date(j['remind_at'])!,
+      delivered = j['delivered'];
+
+  final String id, body;
+  final String? channelId, messageId;
+  final DateTime remindAt;
+  final bool delivered;
+}
+
+class Webhook {
+  Webhook.fromJson(Json j)
+    : id = j['id'],
+      name = j['name'],
+      secret = j['secret'],
+      url = j['url'];
+
+  final String id, name, secret;
+
+  /// Set for outgoing hooks.
+  final String? url;
+}
+
+/// Optional services the server offers.
+class ServerConfig {
+  const ServerConfig({
+    this.email = false,
+    this.google = false,
+    this.calls = false,
+    this.push = false,
+  });
+  ServerConfig.fromJson(Json j)
+    : email = j['email'],
+      google = j['google'],
+      calls = j['calls'],
+      push = j['push'];
+
+  final bool email, google, calls, push;
+}
+
 class Message {
   Message.fromJson(Json j)
     : id = j['id'],
@@ -117,6 +207,8 @@ class Message {
       userId = j['user_id'],
       parentId = j['parent_id'],
       body = j['body'],
+      botName = j['bot_name'],
+      previews = listOf(j['previews'], Preview.fromJson),
       broadcast = j['broadcast'],
       pinned = j['pinned'],
       deleted = j['deleted'],
@@ -128,7 +220,10 @@ class Message {
       files = listOf(j['files'], Attachment.fromJson);
 
   final String id, channelId, userId, body;
-  final String? parentId;
+
+  /// Name of the integration that posted it; [userId] is then whoever set that up.
+  final String? parentId, botName;
+  final List<Preview> previews;
   final bool broadcast, pinned, deleted, edited;
   final int replyCount;
   final DateTime? lastReplyAt;

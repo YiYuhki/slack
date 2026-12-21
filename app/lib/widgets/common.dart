@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
@@ -17,27 +19,32 @@ class Avatar extends StatelessWidget {
     final online = context.select<Store, bool>((s) => s.members[userId]?.online ?? false);
     final name = m?.name ?? '?';
     final scheme = Theme.of(context).colorScheme;
+    final initial = Container(
+      alignment: Alignment.center,
+      decoration: BoxDecoration(
+        color: avatarColor(m?.color ?? 7),
+        shape: BoxShape.circle,
+      ),
+      child: Text(
+        name.characters.first.toUpperCase(),
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: size * .44,
+          height: 1,
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    );
     return SizedBox.square(
       dimension: size,
       child: Stack(
         clipBehavior: Clip.none,
         children: [
-          Container(
-            alignment: Alignment.center,
-            decoration: BoxDecoration(
-              color: avatarColor(m?.color ?? 7),
-              shape: BoxShape.circle,
-            ),
-            child: Text(
-              name.characters.first.toUpperCase(),
-              style: TextStyle(
-                color: Colors.white,
-                fontSize: size * .44,
-                height: 1,
-                fontWeight: FontWeight.w700,
-              ),
-            ),
-          ),
+          m?.avatarFile == null
+              ? initial
+              : ClipOval(
+                  child: ServerImage(m!.avatarFile!, size: size, placeholder: initial),
+                ),
           if (presence)
             Positioned(
               right: -2,
@@ -119,35 +126,49 @@ class PaneHeader extends StatelessWidget {
 
 IconData channelIcon(Channel c) => c.isPrivate ? Icons.lock_outline : Icons.tag;
 
-const _emoji = [
-  '👍', '👎', '👏', '🙏', '🙌', '💪', '👀', '✅', '❌', '❤️', '🔥', '🎉', //
-  '😀', '😂', '🤣', '😊', '😍', '😎', '🤔', '😅', '😢', '😭', '😡', '😱', //
-  '🥳', '😴', '🤯', '🤝', '👋', '🫡', '💯', '⭐', '✨', '⚡', '💡', '📌', //
-  '🚀', '🐛', '🔧', '📝', '📅', '📈', '⏰', '☕', '🍕', '🍺', '🎂', '🎁', //
-  '🌞', '🌧️', '🏠', '🚌', '🌴', '🤒', '🎧', '💻', '❓', '❗', '➕', '🆗',
-];
+/// A small square image stored on the server.
+class ServerImage extends StatelessWidget {
+  const ServerImage(
+    this.fileId, {
+    super.key,
+    required this.size,
+    this.placeholder = const SizedBox(),
+    this.fit = BoxFit.cover,
+  });
+  final String fileId;
+  final double size;
+  final Widget placeholder;
+  final BoxFit fit;
 
-Future<String?> pickEmoji(BuildContext context) => showDialog<String>(
-  context: context,
-  builder: (context) => Dialog(
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 380),
-      child: Padding(
-        padding: const EdgeInsets.all(12),
-        child: Wrap(
-          children: [
-            for (final e in _emoji)
-              InkWell(
-                borderRadius: BorderRadius.circular(8),
-                onTap: () => Navigator.pop(context, e),
-                child: SizedBox.square(
-                  dimension: 44,
-                  child: Center(child: Text(e, style: const TextStyle(fontSize: 22))),
-                ),
-              ),
-          ],
-        ),
-      ),
-    ),
-  ),
-);
+  @override
+  Widget build(BuildContext context) => FutureBuilder<Uint8List>(
+    future: context.read<Store>().file(fileId),
+    builder: (_, snap) => !snap.hasData
+        ? SizedBox.square(dimension: size, child: placeholder)
+        : Image.memory(
+            snap.data!,
+            width: size,
+            height: size,
+            fit: fit,
+            gaplessPlayback: true,
+            errorBuilder: (_, _, _) => placeholder,
+          ),
+  );
+}
+
+/// An emoji character, or the picture behind a custom `:name:`.
+class EmojiView extends StatelessWidget {
+  const EmojiView(this.emoji, {super.key, this.size = 16});
+  final String emoji;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final file = emoji.startsWith(':')
+        ? context.select<Store, String?>((s) => s.emoji[emoji.replaceAll(':', '')])
+        : null;
+    return file == null
+        ? Text(emoji, style: TextStyle(fontSize: size))
+        : ServerImage(file, size: size * 1.25, fit: BoxFit.contain);
+  }
+}

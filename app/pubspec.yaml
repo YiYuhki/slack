@@ -43,6 +43,14 @@ dependencies:
   intl: ^0.20.3
   url_launcher: ^6.3.3
   http_parser: ^4.1.3
+  livekit_client: ^2.15.0
+  firebase_core: ^5.3.0
+  firebase_messaging: ^17.2.0
+  flutter_local_notifications: ^23.2.0
+  desktop_drop: ^0.8.0
+  pasteboard: ^0.6.2
+  dio: ^5.11.1
+  web: ^1.1.2
 
 dev_dependencies:
   flutter_test:
@@ -66,6 +74,8 @@ flutter:
   # included with your application, so that you can use the icons in
   # the material Icons class.
   uses-material-design: true
+  assets:
+    - assets/emoji/emoji.json
   fonts:
     - family: Mono
       fonts:

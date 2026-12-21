@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:dio/dio.dart' as dio;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import 'package:http_parser/http_parser.dart';
@@ -30,6 +31,9 @@ String? parseServer(String input) {
   return uri.origin;
 }
 
+/// Largest file the server accepts.
+const maxUpload = 25 * 1024 * 1024;
+
 class ApiException implements Exception {
   ApiException(this.status, this.message);
   final int status;
@@ -42,6 +46,7 @@ class Api {
   Api({http.Client? client}) : _client = client ?? http.Client();
 
   final http.Client _client;
+  final _dio = dio.Dio();
   String? token;
 
   Map<String, String> get _auth => {if (token != null) 'authorization': 'Bearer $token'};
@@ -82,21 +87,34 @@ class Api {
   Future<dynamic> patch(String path, Object body) => call('PATCH', path, body);
   Future<dynamic> delete(String path) => call('DELETE', path);
 
-  Future<Attachment> upload(String name, Uint8List bytes) async {
-    final res = await _guard(() async {
-      final req = http.MultipartRequest('POST', Uri.parse('$apiBase/api/files'))
-        ..headers.addAll(_auth)
-        ..files.add(
-          http.MultipartFile.fromBytes(
-            'file',
-            bytes,
-            filename: name,
-            contentType: MediaType.parse(_mimeType(name)),
-          ),
-        );
-      return http.Response.fromStream(await _client.send(req));
-    });
-    return Attachment.fromJson(jsonDecode(utf8.decode(res.bodyBytes)));
+  /// Uses dio because package:http cannot report upload progress in browsers.
+  Future<Attachment> upload(
+    String name,
+    Uint8List bytes, {
+    void Function(double fraction)? onProgress,
+  }) async {
+    final file = dio.MultipartFile.fromBytes(
+      bytes,
+      filename: name,
+      contentType: MediaType.parse(mimeType(name)),
+    );
+    try {
+      final res = await _dio.post<Json>(
+        '$apiBase/api/files',
+        data: dio.FormData.fromMap({'file': file}),
+        options: dio.Options(headers: _auth),
+        onSendProgress: (sent, total) {
+          if (total > 0) onProgress?.call(sent / total);
+        },
+      );
+      return Attachment.fromJson(res.data!);
+    } on dio.DioException catch (e) {
+      final body = e.response?.data;
+      throw ApiException(
+        e.response?.statusCode ?? 0,
+        body is Map ? body['error'] : '파일을 올리지 못했습니다',
+      );
+    }
   }
 
   Future<Uint8List> download(String id) async {
@@ -105,7 +123,7 @@ class Api {
   }
 }
 
-String _mimeType(String name) => switch (name.split('.').last.toLowerCase()) {
+String mimeType(String name) => switch (name.split('.').last.toLowerCase()) {
   'png' => 'image/png',
   'jpg' || 'jpeg' => 'image/jpeg',
   'gif' => 'image/gif',

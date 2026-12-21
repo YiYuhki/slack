@@ -5,32 +5,74 @@ import 'package:flutter/widgets.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
+import 'call.dart';
 import 'format.dart';
 import 'models.dart';
+import 'notifier.dart';
 
 enum FeedKind { threads, mentions, saved, pins, search }
 
 /// A cross-channel list of messages shown in the main pane instead of a conversation.
 class Feed {
-  Feed(this.kind, this.title, this.path, {this.query = ''});
+  Feed(this.kind, this.title, this.path, {this.search});
   final FeedKind kind;
-  final String title, path, query;
+  final String title, path;
+  final SearchQuery? search;
   List<Message>? items;
 }
 
+class SearchQuery {
+  const SearchQuery({
+    this.text = '',
+    this.from,
+    this.channel,
+    this.after,
+    this.before,
+    this.hasFile = false,
+  });
+  final String text;
+  final String? from, channel;
+  final DateTime? after, before;
+  final bool hasFile;
+
+  String get params => Uri(
+    queryParameters: {
+      if (text.isNotEmpty) 'q': text,
+      'from': ?from,
+      'channel': ?channel,
+      if (after != null) 'after': after!.toUtc().toIso8601String(),
+      if (before != null) 'before': before!.toUtc().toIso8601String(),
+      if (hasFile) 'has_file': 'true',
+    },
+  ).query;
+}
+
+/// A loaded, gapless stretch of a channel's messages.
 class History {
   List<Message> items = [];
-  bool loaded = false, complete = false, loading = false;
+  bool loaded = false, loading = false;
+
+  /// Whether [items] reaches the first and the newest message of the channel.
+  bool atStart = false, atEnd = true;
+
+  /// Message the view is centred on after jumping to it; null when it sticks to the end.
+  String? anchor;
 }
 
 /// All client state. The server is the source of truth: websocket events patch it, and a
 /// reconnect refetches whatever is on screen.
 class Store extends ChangeNotifier with WidgetsBindingObserver {
-  Store({Api? api}) : api = api ?? Api();
+  Store({Api? api}) : api = api ?? Api() {
+    call = CallController(this)..addListener(notifyListeners);
+    notifier = Notifier(onOpen: openFromNotification);
+  }
 
   final Api api;
+  late final CallController call;
+  late final Notifier notifier;
   Realtime? _live;
 
+  ServerConfig config = const ServerConfig();
   bool booting = true, connected = false;
   Me? me;
   List<Workspace> workspaces = [];
@@ -39,9 +81,15 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   List<Channel> channels = [];
   Set<String> savedIds = {};
 
+  /// Custom emoji of the workspace: name -> file id.
+  Map<String, String> emoji = {};
+
   String? channelId;
   Feed? feed;
   String? threadId;
+
+  /// Message to point out after jumping to it.
+  String? highlighted;
   List<Message>? thread;
 
   /// Where the "new messages" line goes in the open channel; fixed while it stays open.
@@ -66,6 +114,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     final prefs = await SharedPreferences.getInstance();
     if (!kIsWeb) apiBase = prefs.getString('server') ?? apiBase;
     api.token = prefs.getString('token');
+    await loadConfig();
     if (api.token != null) {
       try {
         me = Me.fromJson(await api.get('/me'));
@@ -79,32 +128,79 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
+  Future<void> loadConfig() async {
+    try {
+      config = ServerConfig.fromJson(await api.get('/config'));
+    } on ApiException {
+      config = const ServerConfig(); // unreachable; signing in will report it
+    }
+    notifyListeners();
+  }
+
   /// Points an installed app at a server. The web app always uses the one that served it.
   Future<void> setServer(String input) async {
     final server = parseServer(input);
     if (server == null) throw ApiException(0, '서버 주소가 올바르지 않습니다');
+    if (server == apiBase) return;
     apiBase = server;
     await (await SharedPreferences.getInstance()).setString('server', server);
+    await loadConfig();
   }
 
-  Future<void> login(String email, String password) =>
+  /// Returns false when the account's email still has to be verified with [verify].
+  Future<bool> login(String email, String password) =>
       _signIn('/auth/login', {'email': email, 'password': password});
 
-  Future<void> register(String name, String email, String password) => _signIn(
+  Future<bool> register(String name, String email, String password) => _signIn(
     '/auth/register',
     {'display_name': name, 'email': email, 'password': password},
   );
 
-  Future<void> _signIn(String path, Json body) async {
+  Future<bool> verify(String email, String code) =>
+      _signIn('/auth/verify', {'email': email, 'code': code});
+
+  Future<void> forgotPassword(String email) => api.post('/auth/forgot', {'email': email});
+
+  Future<bool> resetPassword(String email, String code, String password) =>
+      _signIn('/auth/reset', {'email': email, 'code': code, 'password': password});
+
+  Future<({String flowId, Uri url})> startGoogle() async {
+    final res = await api.post('/auth/google');
+    return (flowId: res['flow_id'] as String, url: Uri.parse(res['url']));
+  }
+
+  Future<bool> finishGoogle(String flowId, String code) =>
+      _signIn('/auth/google/finish', {'flow_id': flowId, 'code': code});
+
+  Future<bool> _signIn(String path, Json body) async {
     final res = await api.post(path, body);
+    if (res['needs_verification'] == true) return false;
+    await _setSession(res);
+    await _enter();
+    return true;
+  }
+
+  Future<void> _setSession(dynamic res) async {
     api.token = res['token'];
     me = Me.fromJson(res['user']);
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('token', api.token!);
-    await _enter();
+  }
+
+  /// Signs out every other device; this one continues with a fresh token.
+  Future<void> changePassword(String current, String next) async {
+    _live?.close();
+    try {
+      await _setSession(await api.put('/me/password', {'current': current, 'new': next}));
+    } finally {
+      _connect();
+    }
+    notifier.registerForPush(this);
   }
 
   Future<void> logout() async {
+    await call.leave();
+    await notifier.unregister(api);
     _live?.close();
     _live = null;
     api.token = null;
@@ -118,8 +214,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  Future<void> _enter() async {
-    workspaces = listOf(await api.get('/workspaces'), Workspace.fromJson);
+  void _connect() {
     _live?.close();
     _live = Realtime(
       token: api.token!,
@@ -130,6 +225,11 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         if (up) refresh();
       },
     );
+  }
+
+  Future<void> _enter() async {
+    workspaces = listOf(await api.get('/workspaces'), Workspace.fromJson);
+    _connect();
     if (workspaces.isNotEmpty) {
       final prefs = await SharedPreferences.getInstance();
       final last = prefs.getString('workspace');
@@ -138,6 +238,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       );
     }
     notifyListeners();
+    // Browsers ask only after a click: right after signing in, or in the settings.
+    if (!kIsWeb || !booting) await notifier.requestPermission();
+    notifier.registerForPush(this);
   }
 
   void _resetWorkspace() {
@@ -145,6 +248,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     members = {};
     channels = [];
     savedIds = {};
+    emoji = {};
     channelId = null;
     feed = null;
     thread = null;
@@ -159,7 +263,22 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     workspace = w;
     notifyListeners();
     (await SharedPreferences.getInstance()).setString('workspace', w.id);
-    await Future.wait([reloadChannels(), reloadMembers(), _reloadSaved()]);
+    await Future.wait([reloadChannels(), reloadMembers(), _reloadSaved(), reloadEmoji()]);
+  }
+
+  /// Picks up renames and new invite codes, and leaves a workspace we were removed from.
+  Future<void> reloadWorkspaces() async {
+    workspaces = listOf(await api.get('/workspaces'), Workspace.fromJson);
+    final id = workspace?.id;
+    final current = workspaces.where((w) => w.id == id).firstOrNull;
+    if (current != null) {
+      workspace = current;
+    } else if (id != null) {
+      notices.add('더 이상 ${workspace!.name}의 멤버가 아닙니다');
+      _resetWorkspace();
+      if (workspaces.isNotEmpty) await openWorkspace(workspaces.first);
+    }
+    notifyListeners();
   }
 
   Future<void> createWorkspace(String name) =>
@@ -174,11 +293,19 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     await openWorkspace(w);
   }
 
+  String get _ws => '/workspaces/${workspace!.id}';
+
+  Future<void> renameWorkspace(String name) => api.patch(_ws, {'name': name});
+  Future<void> rotateInvite() => api.post('$_ws/invite');
+  Future<void> setRole(String userId, String role) =>
+      api.patch('$_ws/members/$userId', {'role': role});
+  Future<void> removeMember(String userId) => api.delete('$_ws/members/$userId');
+
   Future<void> reloadMembers() async {
     final w = workspace;
     if (w == null) return;
     final list = listOf(await api.get('/workspaces/${w.id}/members'), Member.fromJson);
-    if (workspace != w) return;
+    if (workspace?.id != w.id) return;
     members = {for (final m in list) m.id: m};
     notifyListeners();
   }
@@ -192,7 +319,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     do {
       seen = _messagesSeen;
       list = listOf(await api.get('/workspaces/${w.id}/channels'), Channel.fromJson);
-      if (workspace != w) return;
+      if (workspace?.id != w.id) return;
     } while (seen != _messagesSeen);
     channels = list;
     if (channelId != null && channel == null) {
@@ -211,15 +338,27 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     final w = workspace;
     if (w == null) return;
     final list = listOf(await api.get('/workspaces/${w.id}/saved'), Message.fromJson);
-    if (workspace == w) savedIds = {for (final m in list) m.id};
+    if (workspace?.id == w.id) savedIds = {for (final m in list) m.id};
+  }
+
+  Future<void> reloadEmoji() async {
+    final w = workspace;
+    if (w == null) return;
+    final list = await api.get('/workspaces/${w.id}/emoji') as List;
+    if (workspace?.id != w.id) return;
+    emoji = {for (final e in list) e['name'] as String: e['file_id'] as String};
+    notifyListeners();
   }
 
   /// Refetches everything on screen; called on (re)connect since events may have been missed.
   Future<void> refresh() => attempt(() async {
     if (workspace == null) return;
     _histories.removeWhere((id, _) => id != channelId);
-    await Future.wait([reloadMembers(), reloadChannels()]);
-    if (channelId case final id?) await _loadLatest(id);
+    await Future.wait([reloadMembers(), reloadChannels(), reloadEmoji()]);
+    if (channelId case final id?) {
+      final anchor = history(id).anchor;
+      await (anchor == null ? _loadLatest(id) : _loadAround(id, anchor));
+    }
     if (threadId != null) await _loadThread();
   });
 
@@ -229,9 +368,13 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Channel? get channel => channelId == null ? null : channelById(channelId!);
   History history(String id) => _histories.putIfAbsent(id, History.new);
   bool isMe(String userId) => userId == me?.id;
-  bool get isOwner => members[me?.id]?.isOwner ?? false;
+  bool isMine(Message m) => isMe(m.userId) && m.botName == null;
+  Member? get myMembership => members[me?.id];
+  bool get isAdmin => myMembership?.isAdmin ?? false;
+  bool get isOwner => myMembership?.role == 'owner';
 
   String nameOf(String userId) => members[userId]?.name ?? '알 수 없음';
+  String authorOf(Message m) => m.botName ?? nameOf(m.userId);
 
   List<String> dmOthers(Channel c) => [...c.dmUserIds.where((id) => !isMe(id))];
 
@@ -263,11 +406,43 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     unreadFrom = c.unread > 0 ? c.lastReadAt : null;
     channelId = id;
     feed = null;
+    highlighted = null;
+    call.expanded = false;
     notifyListeners();
     await attempt(() async {
-      if (!history(id).loaded) await _loadLatest(id);
+      if (!history(id).loaded || history(id).anchor != null) await _loadLatest(id);
       await _markRead(id);
     });
+  }
+
+  /// Opens the channel with the message in the middle; replies open in their thread.
+  Future<void> openMessage(String channel, String message, {String? parentId}) async {
+    if (channelById(channel) == null) return;
+    if (channelId != channel) closeThread();
+    unreadFrom = null;
+    channelId = channel;
+    feed = null;
+    final target = parentId ?? message;
+    highlighted = message;
+    call.expanded = false;
+    history(channel).loaded = false;
+    notifyListeners();
+    await attempt(() async {
+      await _loadAround(channel, target);
+      if (history(channel).atEnd) await _markRead(channel);
+    });
+    if (parentId != null) await openThread(parentId);
+  }
+
+  Future<void> openFromFeed(Message m) =>
+      openMessage(m.channelId, m.id, parentId: m.parentId);
+
+  Future<void> openFromNotification(String workspaceId, String channel) async {
+    if (workspace?.id != workspaceId) {
+      final w = workspaces.where((w) => w.id == workspaceId).firstOrNull;
+      if (w == null || !await attempt(() => openWorkspace(w))) return;
+    }
+    await openChannel(channel);
   }
 
   void goHome() {
@@ -276,22 +451,22 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     closeThread();
   }
 
-  Future<void> openFeed(FeedKind kind, {String query = ''}) async {
-    final w = '/workspaces/${workspace!.id}';
+  Future<void> openFeed(FeedKind kind, {SearchQuery? search}) async {
     final f = switch (kind) {
-      FeedKind.threads => Feed(kind, '스레드', '$w/threads'),
-      FeedKind.mentions => Feed(kind, '나를 멘션', '$w/mentions'),
-      FeedKind.saved => Feed(kind, '저장한 메시지', '$w/saved'),
+      FeedKind.threads => Feed(kind, '스레드', '$_ws/threads'),
+      FeedKind.mentions => Feed(kind, '나를 멘션', '$_ws/mentions'),
+      FeedKind.saved => Feed(kind, '저장한 메시지', '$_ws/saved'),
       FeedKind.pins => Feed(kind, '고정된 메시지', '/channels/$channelId/pins'),
       FeedKind.search => Feed(
         kind,
-        '"$query" 검색 결과',
-        '$w/search?q=${Uri.encodeQueryComponent(query)}',
-        query: query,
+        '검색 결과',
+        '$_ws/search?${search!.params}',
+        search: search,
       ),
     };
     closeThread();
     channelId = null;
+    call.expanded = false;
     feed = f;
     notifyListeners();
     await attempt(() async {
@@ -299,12 +474,6 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     });
     f.items ??= [];
     notifyListeners();
-  }
-
-  /// Opens the thread panel at the message, which works however old it is.
-  Future<void> openFromFeed(Message m) async {
-    await openChannel(m.channelId);
-    await openThread(m.parentId ?? m.id);
   }
 
   Future<void> openThread(String id) async {
@@ -328,42 +497,82 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  // ---- messages ------------------------------------------------------------
+  // ---- history -------------------------------------------------------------
+
+  static const _page = 50;
+
+  Future<List<Message>> _fetch(String channel, [String query = '']) async =>
+      listOf(await api.get('/channels/$channel/messages$query'), Message.fromJson);
 
   Future<void> _loadLatest(String id) async {
     final h = history(id);
-    final page = listOf(await api.get('/channels/$id/messages'), Message.fromJson);
+    final page = await _fetch(id);
     // Keep anything that arrived over the websocket while the request was in flight.
     final ids = {for (final m in page) m.id};
     final newest = page.lastOrNull?.createdAt;
-    final late = h.items.where(
-      (m) => !ids.contains(m.id) && (newest == null || m.createdAt.isAfter(newest)),
-    );
+    final late = h.atEnd
+        ? h.items.where(
+            (m) => !ids.contains(m.id) && (newest == null || m.createdAt.isAfter(newest)),
+          )
+        : const <Message>[];
     h
       ..items = [...page, ...late]
-      ..complete = page.length < 50
+      ..atStart = page.length < _page
+      ..atEnd = true
+      ..anchor = null
       ..loaded = true;
     notifyListeners();
   }
 
-  Future<void> loadOlder(String id) async {
+  Future<void> showLatest(String id) => attempt(() async {
+    highlighted = null;
+    await _loadLatest(id);
+    await _markRead(id);
+  });
+
+  Future<void> _loadAround(String id, String message) async {
     final h = history(id);
-    if (h.loading || h.complete || !h.loaded || h.items.isEmpty) return;
+    final page = await _fetch(id, '?around=$message');
+    final at = page.indexWhere((m) => m.id == message);
+    final newer = page.length - 1 - at;
+    h
+      ..items = page
+      ..atStart = at < _page ~/ 2
+      ..atEnd = newer < _page ~/ 2
+      // Close to the end it is in view anyway.
+      ..anchor = newer < 6 ? null : message
+      ..loaded = true;
+    notifyListeners();
+  }
+
+  Future<void> loadOlder(String id) => _extend(id, older: true);
+  Future<void> loadNewer(String id) => _extend(id, older: false);
+
+  Future<void> _extend(String id, {required bool older}) async {
+    final h = history(id);
+    if (h.loading || !h.loaded || h.items.isEmpty) return;
+    if (older ? h.atStart : h.atEnd) return;
     h.loading = true;
     await attempt(() async {
-      final first = h.items.first.id;
-      final page = listOf(
-        await api.get('/channels/$id/messages?before=$first'),
-        Message.fromJson,
-      );
-      // A reconnect may have replaced the list meanwhile; then this page no longer fits.
-      if (h.items.firstOrNull?.id != first) return;
-      h.items = [...page, ...h.items];
-      h.complete = page.length < 50;
+      String? edge() => (older ? h.items.firstOrNull : h.items.lastOrNull)?.id;
+      final from = edge();
+      final page = await _fetch(id, '?${older ? 'before' : 'after'}=$from');
+      // A reconnect or jump may have replaced the list; then this page no longer fits.
+      if (edge() != from) return;
+      if (older) {
+        h.items = [...page, ...h.items];
+        h.atStart = page.length < _page;
+      } else {
+        h.items = [...h.items, ...page];
+        h.atEnd = page.length < _page;
+        if (_watching(id) && (channelById(id)?.unread ?? 0) > 0) await _markRead(id);
+      }
     });
     h.loading = false;
     notifyListeners();
   }
+
+  // ---- messages ------------------------------------------------------------
 
   Future<void> send(
     String channel,
@@ -380,6 +589,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     });
     _apply(Message.fromJson(res), created: true);
     notifyListeners();
+    if (parentId == null && history(channel).anchor != null) await _loadLatest(channel);
   }
 
   Future<void> editMessage(Message m, String body) =>
@@ -412,13 +622,54 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     }
 
     final h = _histories[m.channelId];
-    if (h != null && !replace(h.items) && created && m.inChannel) {
+    if (h != null && !replace(h.items) && created && m.inChannel && h.atEnd) {
       h.items = [...h.items, m];
     }
     if (thread != null && !replace(thread) && created && m.parentId == threadId) {
       thread = [...thread!, m];
     }
     replace(feed?.items);
+  }
+
+  // ---- later ---------------------------------------------------------------
+
+  Future<void> schedule(String channel, String body, DateTime at, {String? parentId}) =>
+      api.post('/channels/$channel/scheduled', {
+        'body': body,
+        'parent_id': parentId,
+        'send_at': at.toUtc().toIso8601String(),
+      });
+
+  Future<List<Scheduled>> scheduled() async =>
+      listOf(await api.get('$_ws/scheduled'), Scheduled.fromJson);
+  Future<void> cancelScheduled(String id) => api.delete('/scheduled/$id');
+
+  Future<void> remind(String body, DateTime at, {Message? message}) => api.post(
+    '$_ws/reminders',
+    {'message_id': message?.id, 'body': body, 'remind_at': at.toUtc().toIso8601String()},
+  );
+
+  Future<List<Reminder>> reminders() async =>
+      listOf(await api.get('$_ws/reminders'), Reminder.fromJson);
+  Future<void> deleteReminder(String id) => api.delete('/reminders/$id');
+
+  // ---- integrations --------------------------------------------------------
+
+  Future<List<Webhook>> webhooks(String channel) async =>
+      listOf(await api.get('/channels/$channel/webhooks'), Webhook.fromJson);
+  Future<void> addWebhook(String channel, String name, String url) =>
+      api.post('/channels/$channel/webhooks', {'name': name, 'url': url});
+  Future<void> deleteWebhook(String id) => api.delete('/webhooks/$id');
+
+  Future<void> addEmoji(String name, String fileName, Uint8List bytes) async {
+    final file = await api.upload(fileName, bytes);
+    await api.post('$_ws/emoji', {'name': name, 'file_id': file.id});
+    await reloadEmoji();
+  }
+
+  Future<void> deleteEmoji(String name) async {
+    await api.delete('$_ws/emoji/${Uri.encodeComponent(name)}');
+    await reloadEmoji();
   }
 
   // ---- channels ------------------------------------------------------------
@@ -428,7 +679,8 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     return s == null || s == AppLifecycleState.resumed;
   }
 
-  bool _watching(String? id) => id != null && id == channelId && _foreground;
+  bool _watching(String? id) =>
+      id != null && id == channelId && _foreground && history(id).atEnd;
 
   Future<void> _markRead(String id) async {
     final c = channelById(id);
@@ -446,17 +698,13 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> createChannel(String name, String topic, bool private) => _openResult(
-    api.post('/workspaces/${workspace!.id}/channels', {
-      'name': name,
-      'topic': topic,
-      'private': private,
-    }),
+    api.post('$_ws/channels', {'name': name, 'topic': topic, 'private': private}),
   );
 
   Future<void> joinChannel(String id) => _openResult(api.post('/channels/$id/join'));
 
   Future<void> openDm(List<String> userIds) =>
-      _openResult(api.post('/workspaces/${workspace!.id}/dms', {'user_ids': userIds}));
+      _openResult(api.post('$_ws/dms', {'user_ids': userIds}));
 
   Future<void> updateChannel(Channel c, String name, String topic) async {
     await api.patch('/channels/${c.id}', {'name': name, 'topic': topic});
@@ -473,16 +721,21 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     await reloadChannels();
   }
 
-  Future<List<PublicChannel>> browseChannels() async => listOf(
-    await api.get('/workspaces/${workspace!.id}/channels/browse'),
-    PublicChannel.fromJson,
-  );
+  Future<void> setNotify(Channel c, String level) async {
+    await api.put('/channels/${c.id}/notify', {'level': level});
+    await reloadChannels();
+  }
+
+  Future<List<PublicChannel>> browseChannels() async =>
+      listOf(await api.get('$_ws/channels/browse'), PublicChannel.fromJson);
 
   Future<List<String>> channelMembers(String id) async =>
       List<String>.from(await api.get('/channels/$id/members'));
 
   Future<void> addMembers(String id, List<String> users) =>
       api.post('/channels/$id/members', {'user_ids': users});
+
+  // ---- profile -------------------------------------------------------------
 
   Future<void> updateMe(String name, String emoji, String text) async {
     me = Me.fromJson(
@@ -493,6 +746,25 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       }),
     );
     await reloadMembers();
+  }
+
+  /// Null removes the picture.
+  Future<void> setAvatar(({String name, Uint8List bytes})? image) async {
+    final id = image == null ? null : (await api.upload(image.name, image.bytes)).id;
+    me = Me.fromJson(await api.put('/me/avatar', {'file_id': id}));
+    await reloadMembers();
+  }
+
+  Future<void> setQuiet({int? start, int? end, DateTime? snoozeUntil}) async {
+    me = Me.fromJson(
+      await api.put('/me/quiet', {
+        'start': start,
+        'end': end,
+        'utc_offset': DateTime.now().timeZoneOffset.inMinutes,
+        'snooze_until': snoozeUntil?.toUtc().toIso8601String(),
+      }),
+    );
+    notifyListeners();
   }
 
   void sendTyping(String channel, String? thread) {
@@ -507,7 +779,11 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   void _onEvent(Json e) {
     switch (e['type']) {
       case 'message_created':
-        _onCreated(Message.fromJson(e['message']), List<String>.from(e['mentioned']));
+        _onCreated(
+          Message.fromJson(e['message']),
+          mentionsMe: (e['mentioned'] as List).contains(me?.id),
+          notify: (e['notify'] as List).contains(me?.id),
+        );
       case 'message_updated':
         _apply(Message.fromJson(e['message']));
       case 'read':
@@ -519,23 +795,36 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         _setTyping('${e['channel_id']}|${e['parent_id']}', e['user_id']);
       case 'presence':
         members[e['user_id']]?.online = e['online'];
+      case 'call_changed':
+        _onCall(e['channel_id'], List<String>.from(e['user_ids']), e['started_by']);
+      case 'reminder':
+        final r = Reminder.fromJson(e['reminder']);
+        _alert('⏰ 리마인더', r.body, r.channelId, always: true);
       case 'channels_changed':
         attempt(reloadChannels);
       case 'members_changed':
         attempt(reloadMembers);
+      case 'emoji_changed':
+        attempt(reloadEmoji);
+      case 'workspaces_changed':
+        attempt(reloadWorkspaces);
+      case 'session_revoked':
+        // Unless we caused it, in which case the token has been replaced already.
+        attempt(() => api.get('/me'));
     }
     notifyListeners();
   }
 
-  void _onCreated(Message m, List<String> mentioned) {
+  void _onCreated(Message m, {required bool mentionsMe, required bool notify}) {
     _messagesSeen++;
     _apply(m, created: true);
     _typing['${m.channelId}|${m.parentId}']?.remove(m.userId)?.cancel();
-    if (isMe(m.userId)) return;
+    if (isMine(m)) return;
     final c = channelById(m.channelId);
     if (c == null) {
       // A conversation we have not listed yet, or one in another workspace.
       attempt(reloadChannels);
+      if (notify) _alert(m.botName ?? '새 메시지', plain(m), null);
       return;
     }
     if (_watching(c.id)) {
@@ -543,13 +832,31 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       return;
     }
     if (m.inChannel) c.unread++;
-    final mentionsMe = mentioned.contains(me?.id);
     if (mentionsMe) c.mentions++;
-    if (mentionsMe || c.isDm) {
+    if (notify) {
       final where = c.isDm ? '' : ' (#${c.name})';
       final text = m.body.isEmpty ? '파일을 보냈습니다' : plain(m);
-      notices.add('${nameOf(m.userId)}$where: $text');
+      _alert('${authorOf(m)}$where', text, c.id);
     }
+  }
+
+  void _onCall(String channel, List<String> users, String? startedBy) {
+    final c = channelById(channel);
+    if (c == null) return;
+    c.callUserIds = users;
+    if (startedBy != null && !isMe(startedBy) && !c.muted) {
+      final where = c.isDm ? '' : '#${c.name}에서 ';
+      _alert(nameOf(startedBy), '$where통화를 시작했습니다', channel);
+    }
+  }
+
+  /// A toast while the app is in use, otherwise a system notification.
+  void _alert(String title, String text, String? channel, {bool always = false}) {
+    if (_foreground) {
+      notices.add('$title: $text');
+      if (!always) return;
+    }
+    notifier.show(title, text, workspace?.id, channel, pushed: config.push);
   }
 
   void _setTyping(String key, String user) {

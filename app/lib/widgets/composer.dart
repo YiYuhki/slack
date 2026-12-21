@@ -4,10 +4,25 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
+import '../api.dart';
+import '../clipboard.dart';
 import '../format.dart';
 import '../models.dart';
+import '../notifier.dart';
 import '../store.dart';
 import 'common.dart';
+import 'emoji_picker.dart';
+import 'later.dart';
+
+class _Upload {
+  _Upload(this.name, this.bytes);
+  final String name;
+  final Uint8List bytes;
+  double progress = 0;
+
+  /// Set once the server has it.
+  Attachment? file;
+}
 
 /// Message input with mention completion. Also used, with [editing], to edit in place.
 class Composer extends StatefulWidget {
@@ -25,16 +40,17 @@ class Composer extends StatefulWidget {
   final VoidCallback? onDone;
 
   @override
-  State<Composer> createState() => _ComposerState();
+  State<Composer> createState() => ComposerState();
 }
 
-class _ComposerState extends State<Composer> {
+class ComposerState extends State<Composer> {
   static final _mention = RegExp(r'(?:^|\s)@([^\s@]*)$');
 
   late final Store _store = context.read<Store>();
   late final TextEditingController _text;
   final _focus = FocusNode();
-  final _files = <Attachment>[];
+  final _files = <_Upload>[];
+  late final void Function() _stopListening;
   final _picked = <String, String>{};
   bool _broadcast = false, _busy = false;
 
@@ -58,11 +74,15 @@ class _ComposerState extends State<Composer> {
       text: edited == null ? _store.drafts[_draftKey] : _store.plain(edited),
     )..addListener(_onText);
     _focus.onKeyEvent = _onKey;
+    _stopListening = listenForPastedFiles((files) {
+      if (_focus.hasFocus) addFiles(files);
+    });
   }
 
   @override
   void dispose() {
     if (widget.editing == null) _store.drafts[_draftKey] = _text.text;
+    _stopListening();
     _text.dispose();
     _focus.dispose();
     super.dispose();
@@ -129,6 +149,14 @@ class _ComposerState extends State<Composer> {
         return KeyEventResult.handled;
       }
     }
+    final keys = HardwareKeyboard.instance;
+    if (!kIsWeb &&
+        !isMobile &&
+        key == LogicalKeyboardKey.keyV &&
+        (keys.isControlPressed || keys.isMetaPressed)) {
+      _paste();
+      return KeyEventResult.handled;
+    }
     if (enter && !HardwareKeyboard.instance.isShiftPressed) {
       _submit();
       return KeyEventResult.handled;
@@ -156,28 +184,81 @@ class _ComposerState extends State<Composer> {
     _focus.requestFocus();
   }
 
-  Future<void> _addEmoji() async {
-    final emoji = await pickEmoji(context);
-    if (emoji == null) return;
+  void _insert(String text) {
     final sel = _text.selection;
     final end = _text.text.length;
-    _replace(sel.isValid ? sel.start : end, sel.isValid ? sel.end : end, emoji);
+    _replace(sel.isValid ? sel.start : end, sel.isValid ? sel.end : end, text);
   }
 
-  Future<void> _attach() async {
-    final picked = await FilePicker.pickFiles();
-    for (final f in picked) {
-      final ok = await _store.attempt(() async {
-        final a = await _store.api.upload(f.name, await f.readAsBytes());
-        if (mounted) setState(() => _files.add(a));
-      });
-      if (!ok) break;
+  Future<void> _addEmoji() async {
+    final emoji = await pickEmoji(context);
+    if (emoji != null) _insert(emoji);
+  }
+
+  /// Desktop only: attaches files and images, and pastes text as usual.
+  Future<void> _paste() async {
+    final files = await readPastedFiles();
+    if (files.isNotEmpty) return addFiles(files);
+    final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+    if (text != null && mounted) _insert(text);
+  }
+
+  Future<void> _attach() async => addFiles([
+    for (final f in await FilePicker.pickFiles())
+      (name: f.name, bytes: await f.readAsBytes()),
+  ]);
+
+  Future<void> addFiles(List<({String name, Uint8List bytes})> files) async {
+    if (!mounted || widget.editing != null) return;
+    final uploads = [
+      for (final f in files)
+        if (f.bytes.length <= maxUpload) _Upload(f.name, f.bytes),
+    ];
+    if (uploads.length < files.length) {
+      _store.notices.add('${maxUpload >> 20}MB가 넘는 파일은 첨부할 수 없습니다');
     }
+    setState(() => _files.addAll(uploads));
+    _focus.requestFocus();
+    for (final u in uploads) {
+      final ok = await _store.attempt(() async {
+        u.file = await _store.api.upload(
+          u.name,
+          u.bytes,
+          onProgress: (p) {
+            if (mounted) setState(() => u.progress = p);
+          },
+        );
+      });
+      if (!mounted) return;
+      setState(() {
+        if (!ok) _files.remove(u);
+      });
+    }
+  }
+
+  Future<void> _schedule() async {
+    final body = encodeMentions(_text.text, _store.members.values, _picked);
+    if (body.trim().isEmpty || _files.isNotEmpty) {
+      _store.notices.add(_files.isEmpty ? '보낼 내용을 먼저 입력하세요' : '파일은 예약해서 보낼 수 없습니다');
+      return;
+    }
+    final at = await pickMoment(context, '언제 보낼까요?');
+    if (at == null) return;
+    final ok = await _store.attempt(
+      () => _store.schedule(widget.channelId, body, at, parentId: widget.parentId),
+    );
+    if (!ok) return;
+    if (mounted) _text.clear();
+    _store.notices.add('${momentLabel(at)}에 보내도록 예약했습니다');
   }
 
   Future<void> _submit() async {
     final raw = _text.text;
     if (_busy || (raw.trim().isEmpty && _files.isEmpty && widget.editing == null)) return;
+    if (_files.any((f) => f.file == null)) {
+      _store.notices.add('파일을 다 올리면 보낼 수 있습니다');
+      return;
+    }
     final body = encodeMentions(raw, _store.members.values, _picked);
     final files = [..._files];
     _busy = true;
@@ -195,7 +276,7 @@ class _ComposerState extends State<Composer> {
         body,
         parentId: widget.parentId,
         broadcast: _broadcast,
-        files: files,
+        files: [for (final f in files) f.file!],
       ),
     );
     _busy = false;
@@ -256,6 +337,14 @@ class _ComposerState extends State<Composer> {
                     children: [
                       for (final f in _files)
                         InputChip(
+                          avatar: f.file == null
+                              ? CircularProgressIndicator(
+                                  value: f.progress < 1 ? f.progress : null,
+                                  strokeWidth: 2,
+                                )
+                              : f.file!.isImage
+                              ? Image.memory(f.bytes, fit: BoxFit.cover)
+                              : const Icon(Icons.insert_drive_file_outlined),
                           label: Text(f.name),
                           onDeleted: () => setState(() => _files.remove(f)),
                         ),
@@ -313,6 +402,12 @@ class _ComposerState extends State<Composer> {
                     if (widget.parentId == null) const Spacer(),
                     if (editing)
                       TextButton(onPressed: widget.onDone, child: const Text('취소')),
+                    if (!editing)
+                      IconButton(
+                        tooltip: '예약 전송',
+                        onPressed: _schedule,
+                        icon: const Icon(Icons.schedule_send_outlined, size: 20),
+                      ),
                     IconButton.filled(
                       tooltip: editing ? '저장' : '보내기',
                       onPressed: _submit,

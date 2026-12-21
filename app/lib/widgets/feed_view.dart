@@ -5,6 +5,8 @@ import '../format.dart';
 import '../store.dart';
 import 'common.dart';
 import 'message_body.dart';
+import 'message_tile.dart';
+import 'search.dart';
 
 class FeedView extends StatelessWidget {
   const FeedView({super.key, required this.feed, required this.wide});
@@ -18,7 +20,11 @@ class FeedView extends StatelessWidget {
     final items = feed.items?.where((m) => !m.deleted).toList();
     return Column(
       children: [
-        PaneHeader(title: Text(feed.title), onBack: wide ? null : s.goHome),
+        PaneHeader(
+          title: Text(feed.title),
+          subtitle: feed.search == null ? null : describeSearch(s, feed.search!),
+          onBack: wide ? null : s.goHome,
+        ),
         Expanded(
           child: items == null
               ? const Center(child: CircularProgressIndicator())
@@ -43,13 +49,13 @@ class FeedView extends StatelessWidget {
                             crossAxisAlignment: CrossAxisAlignment.start,
                             spacing: 12,
                             children: [
-                              Avatar(m.userId, size: 32),
+                              AuthorAvatar(m, size: 32),
                               Expanded(
                                 child: Column(
                                   crossAxisAlignment: CrossAxisAlignment.start,
                                   children: [
                                     Text(
-                                      '${s.nameOf(m.userId)} · $where · ${momentLabel(m.createdAt)}',
+                                      '${s.authorOf(m)} · $where · ${momentLabel(m.createdAt)}',
                                       style: t.textTheme.labelMedium,
                                     ),
                                     if (m.body.isNotEmpty) MessageBody(m.body),

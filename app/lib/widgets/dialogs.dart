@@ -18,26 +18,30 @@ void showAddWorkspace(BuildContext context) => showDialog(
 );
 
 /// A small form dialog: closes only when [onSubmit] succeeds.
-class _FormDialog extends StatefulWidget {
-  const _FormDialog({
+class FormDialog extends StatefulWidget {
+  const FormDialog({
+    super.key,
     required this.title,
     required this.action,
     required this.fields,
     required this.onSubmit,
     this.toggle,
+    this.obscure = false,
   });
+
   final String title, action;
 
   /// Label and initial text of each field.
   final List<(String, String)> fields;
   final (String, String)? toggle;
+  final bool obscure;
   final Future<void> Function(List<String> values, bool toggled) onSubmit;
 
   @override
-  State<_FormDialog> createState() => _FormDialogState();
+  State<FormDialog> createState() => _FormDialogState();
 }
 
-class _FormDialogState extends State<_FormDialog> {
+class _FormDialogState extends State<FormDialog> {
   late final _controllers = [
     for (final f in widget.fields) TextEditingController(text: f.$2),
   ];
@@ -74,6 +78,7 @@ class _FormDialogState extends State<_FormDialog> {
             TextField(
               controller: _controllers[i],
               autofocus: i == 0,
+              obscureText: widget.obscure,
               decoration: InputDecoration(labelText: f.$1),
               onSubmitted: (_) => _submit(),
             ),
@@ -95,11 +100,72 @@ class _FormDialogState extends State<_FormDialog> {
   );
 }
 
+/// A list fetched when the dialog opens and again after each change to it.
+class ListDialog<T> extends StatefulWidget {
+  const ListDialog({
+    super.key,
+    required this.title,
+    required this.empty,
+    required this.load,
+    required this.tile,
+    required this.onAdd,
+    required this.addLabel,
+  });
+  final String title, empty, addLabel;
+  final Future<List<T>> Function() load;
+  final Widget Function(BuildContext, T item, VoidCallback reload) tile;
+  final void Function(BuildContext, VoidCallback reload) onAdd;
+
+  @override
+  State<ListDialog<T>> createState() => _ListDialogState<T>();
+}
+
+class _ListDialogState<T> extends State<ListDialog<T>> {
+  List<T>? _items;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() => context.read<Store>().attempt(() async {
+    final items = await widget.load();
+    if (mounted) setState(() => _items = items);
+  });
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: SizedBox(
+      width: 460,
+      child: switch (_items) {
+        null => const SizedBox(
+          height: 80,
+          child: Center(child: CircularProgressIndicator()),
+        ),
+        [] => Text(widget.empty),
+        final items => ListView(
+          shrinkWrap: true,
+          children: [for (final i in items) widget.tile(context, i, _load)],
+        ),
+      },
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => widget.onAdd(context, _load),
+        child: Text(widget.addLabel),
+      ),
+      TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
+    ],
+  );
+}
+
 void showChannelEditor(BuildContext context, [Channel? channel]) {
   final s = context.read<Store>();
   showDialog(
     context: context,
-    builder: (_) => _FormDialog(
+    builder: (_) => FormDialog(
       title: channel == null ? '채널 만들기' : '채널 정보 수정',
       action: channel == null ? '만들기' : '저장',
       fields: [('이름', channel?.name ?? ''), ('주제 (선택)', channel?.topic ?? '')],
@@ -116,7 +182,7 @@ void showProfileEditor(BuildContext context) {
   final me = s.me!;
   showDialog(
     context: context,
-    builder: (_) => _FormDialog(
+    builder: (_) => FormDialog(
       title: '프로필 및 상태',
       action: '저장',
       fields: [

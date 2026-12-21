@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../format.dart';
 import '../store.dart';
+import 'common.dart';
 
 class MessageBody extends StatefulWidget {
   const MessageBody(this.body, {super.key, this.edited = false});
@@ -45,6 +46,15 @@ class _MessageBodyState extends State<MessageBody> {
             borderRadius: BorderRadius.circular(6),
           ),
           child: Text(seg.text, style: const TextStyle(fontFamily: 'Mono', fontSize: 13)),
+        ),
+      );
+    }
+    if (has(Style.emoji)) {
+      return WidgetSpan(
+        alignment: PlaceholderAlignment.middle,
+        child: Tooltip(
+          message: ':${seg.text}:',
+          child: EmojiView(':${seg.text}:', size: 17),
         ),
       );
     }
@@ -91,7 +101,12 @@ class _MessageBodyState extends State<MessageBody> {
       TextSpan(
         style: t.textTheme.bodyMedium?.copyWith(fontSize: 15, height: 1.45),
         children: [
-          for (final seg in parseMarkup(widget.body, s.nameOf))
+          for (final seg in parseMarkup(
+            widget.body,
+            s.nameOf,
+            const {},
+            s.emoji.keys.toSet(),
+          ))
             _span(seg, s, t.colorScheme),
           if (widget.edited) TextSpan(text: ' (편집됨)', style: t.textTheme.bodySmall),
         ],

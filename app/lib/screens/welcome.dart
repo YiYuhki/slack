@@ -1,6 +1,7 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../api.dart';
 import '../store.dart';
@@ -43,6 +44,8 @@ class _Card extends StatelessWidget {
   }
 }
 
+enum _Step { signIn, register, verify, forgot, reset, google }
+
 class SignInScreen extends StatefulWidget {
   const SignInScreen({super.key});
 
@@ -55,80 +58,157 @@ class _SignInScreenState extends State<SignInScreen> {
   final _name = TextEditingController();
   final _email = TextEditingController();
   final _password = TextEditingController();
-  bool _registering = false, _busy = false;
+  final _code = TextEditingController();
+  _Step _step = _Step.signIn;
+  String _googleFlow = '';
+  bool _busy = false;
 
   @override
   void dispose() {
-    _server.dispose();
-    _name.dispose();
-    _email.dispose();
-    _password.dispose();
+    for (final c in [_server, _name, _email, _password, _code]) {
+      c.dispose();
+    }
     super.dispose();
   }
 
-  Future<void> _submit() async {
+  void _go(_Step step) => setState(() {
+    _step = step;
+    _code.clear();
+  });
+
+  Future<void> _run(Future<void> Function(Store) action) async {
     if (_busy) return;
     setState(() => _busy = true);
     final s = context.read<Store>();
     await s.attempt(() async {
       if (!kIsWeb) await s.setServer(_server.text);
-      await (_registering
-          ? s.register(_name.text, _email.text, _password.text)
-          : s.login(_email.text, _password.text));
+      await action(s);
     });
     if (mounted) setState(() => _busy = false);
   }
 
+  Future<void> _submit() => _run((s) async {
+    final email = _email.text, password = _password.text, code = _code.text.trim();
+    switch (_step) {
+      case _Step.signIn:
+        if (!await s.login(email, password)) _go(_Step.verify);
+      case _Step.register:
+        if (!await s.register(_name.text, email, password)) _go(_Step.verify);
+      case _Step.verify:
+        await s.verify(email, code);
+      case _Step.forgot:
+        await s.forgotPassword(email);
+        _password.clear();
+        _go(_Step.reset);
+      case _Step.reset:
+        await s.resetPassword(email, code, password);
+      case _Step.google:
+        await s.finishGoogle(_googleFlow, code);
+    }
+  });
+
+  Future<void> _google() => _run((s) async {
+    final flow = await s.startGoogle();
+    _googleFlow = flow.flowId;
+    await launchUrl(flow.url, mode: LaunchMode.externalApplication);
+    if (mounted) _go(_Step.google);
+  });
+
   @override
-  Widget build(BuildContext context) => _Card(
-    title: '마루',
-    subtitle: _registering ? '계정을 만들고 팀과 대화를 시작하세요.' : '다시 만나 반갑습니다.',
-    children: [
-      if (!kIsWeb)
-        TextField(
-          controller: _server,
-          textInputAction: TextInputAction.next,
-          keyboardType: TextInputType.url,
-          autocorrect: false,
-          decoration: const InputDecoration(
-            labelText: '서버 주소',
-            hintText: 'https://chat.example.com',
+  Widget build(BuildContext context) {
+    final config = context.watch<Store>().config;
+    final (subtitle, action) = switch (_step) {
+      _Step.signIn => ('다시 만나 반갑습니다.', '로그인'),
+      _Step.register => ('계정을 만들고 팀과 대화를 시작하세요.', '가입하기'),
+      _Step.verify => ('${_email.text}(으)로 보낸 확인 코드를 입력하세요.', '확인'),
+      _Step.forgot => ('가입한 이메일로 재설정 코드를 보내 드립니다.', '코드 받기'),
+      _Step.reset => ('메일로 받은 코드와 새 비밀번호를 입력하세요.', '비밀번호 바꾸기'),
+      _Step.google => ('브라우저에서 Google 로그인을 마친 뒤, 거기에 표시된 코드를 입력하세요.', '로그인'),
+    };
+    final entry = _step == _Step.signIn || _step == _Step.register;
+    final withCode =
+        _step == _Step.verify || _step == _Step.reset || _step == _Step.google;
+    return _Card(
+      title: '마루',
+      subtitle: subtitle,
+      children: [
+        if (!kIsWeb && entry)
+          Focus(
+            // What the server offers decides which buttons are shown below.
+            onFocusChange: (focused) {
+              final s = context.read<Store>();
+              if (!focused && parseServer(_server.text) != null) {
+                s.attempt(() => s.setServer(_server.text));
+              }
+            },
+            child: TextField(
+              controller: _server,
+              textInputAction: TextInputAction.next,
+              keyboardType: TextInputType.url,
+              autocorrect: false,
+              decoration: const InputDecoration(
+                labelText: '서버 주소',
+                hintText: 'https://chat.example.com',
+              ),
+            ),
           ),
+        if (_step == _Step.register)
+          TextField(
+            controller: _name,
+            textInputAction: TextInputAction.next,
+            autofillHints: const [AutofillHints.name],
+            decoration: const InputDecoration(labelText: '이름'),
+          ),
+        if (entry || _step == _Step.forgot)
+          TextField(
+            controller: _email,
+            textInputAction: TextInputAction.next,
+            keyboardType: TextInputType.emailAddress,
+            autofillHints: const [AutofillHints.email],
+            decoration: const InputDecoration(labelText: '이메일'),
+          ),
+        if (withCode)
+          TextField(
+            controller: _code,
+            autofocus: true,
+            keyboardType: TextInputType.number,
+            autofillHints: const [AutofillHints.oneTimeCode],
+            onSubmitted: (_) => _submit(),
+            decoration: const InputDecoration(labelText: '코드 (숫자 8자리)'),
+          ),
+        if (entry || _step == _Step.reset)
+          TextField(
+            controller: _password,
+            obscureText: true,
+            onSubmitted: (_) => _submit(),
+            autofillHints: const [AutofillHints.password],
+            decoration: InputDecoration(
+              labelText: _step == _Step.reset ? '새 비밀번호' : '비밀번호',
+              helperText: _step == _Step.signIn ? null : '8자 이상',
+            ),
+          ),
+        FilledButton(onPressed: _busy ? null : _submit, child: Text(action)),
+        if (entry && config.google)
+          OutlinedButton(
+            onPressed: _busy ? null : _google,
+            child: const Text('Google로 계속하기'),
+          ),
+        if (_step == _Step.signIn && config.email)
+          TextButton(
+            onPressed: () => _go(_Step.forgot),
+            child: const Text('비밀번호를 잊으셨나요?'),
+          ),
+        TextButton(
+          onPressed: () => _go(_step == _Step.signIn ? _Step.register : _Step.signIn),
+          child: Text(switch (_step) {
+            _Step.signIn => '새 계정 만들기',
+            _Step.register => '이미 계정이 있어요',
+            _ => '로그인으로 돌아가기',
+          }),
         ),
-      if (_registering)
-        TextField(
-          controller: _name,
-          textInputAction: TextInputAction.next,
-          autofillHints: const [AutofillHints.name],
-          decoration: const InputDecoration(labelText: '이름'),
-        ),
-      TextField(
-        controller: _email,
-        textInputAction: TextInputAction.next,
-        keyboardType: TextInputType.emailAddress,
-        autofillHints: const [AutofillHints.email],
-        decoration: const InputDecoration(labelText: '이메일'),
-      ),
-      TextField(
-        controller: _password,
-        obscureText: true,
-        onSubmitted: (_) => _submit(),
-        autofillHints: const [AutofillHints.password],
-        decoration: InputDecoration(
-          labelText: '비밀번호',
-          helperText: _registering ? '8자 이상' : null,
-        ),
-      ),
-      FilledButton(
-        onPressed: _busy ? null : _submit,
-        child: Text(_registering ? '가입하기' : '로그인'),
-      ),
-      TextButton(
-        onPressed: () => setState(() => _registering = !_registering),
-        child: Text(_registering ? '이미 계정이 있어요' : '새 계정 만들기'),
-      ),
-    ],
-  );
+      ],
+    );
+  }
 }
 
 class WorkspaceSetupScreen extends StatelessWidget {
