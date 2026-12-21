@@ -1,0 +1,42 @@
+import 'package:flutter_test/flutter_test.dart';
+import 'package:maru/format.dart';
+import 'package:maru/models.dart';
+
+const id = '0198f000-0000-7000-8000-000000000001';
+const id2 = '0198f000-0000-7000-8000-000000000002';
+
+Member member(String id, String name) => Member.fromJson({
+  'id': id,
+  'display_name': name,
+  'email': '',
+  'avatar_color': 0,
+  'status_emoji': '',
+  'status_text': '',
+  'role': 'member',
+  'online': false,
+});
+
+String render(String body) => parseMarkup(body, (_) => '철수').join('|');
+
+void main() {
+  test('markup', () {
+    expect(render('a *b* _c_ ~d~'), 'a []|b[bold]| []|c[italic]| []|d[strike]');
+    expect(render('*굵게*는'), '굵게[bold]|는[]');
+    expect(render('*a _b_*'), 'a [bold]|b[bold, italic]');
+    expect(render('snake_case_name 2*3*4'), 'snake_case_name 2*3*4[]');
+    expect(render('`*x*`'), '*x*[code]');
+    expect(render('```\na\n b\n```'), 'a\n b[codeBlock]');
+    expect(render('(https://a.kr/b_c_d).'), '([]|https://a.kr/b_c_d[link]|).[]');
+    expect(render('<@$id>님 <!channel>'), '@철수[mention]|님 []|@채널[mention]');
+  });
+
+  test('mentions survive a round trip', () {
+    final members = [member(id, 'Ann'), member(id2, 'Ann Lee')];
+    String encode(String s, [Map<String, String> picked = const {}]) =>
+        encodeMentions(s, members, picked);
+    expect(encode('@Ann Lee님, @Ann!'), '<@$id2>님, <@$id>!');
+    expect(encode('@Annex a@Ann @채널'), '@Annex a@Ann <!channel>');
+    expect(encode('@Ann', {'Ann': id2}), '<@$id2>');
+    expect(decodeMentions('<@$id> <!channel>', (_) => 'Ann'), '@Ann @채널');
+  });
+}

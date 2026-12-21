@@ -1,0 +1,39 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: maru
+      POSTGRES_DB: maru
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?copy .env.example to .env first}
+    volumes:
+      - db:/var/lib/postgresql # postgres 18 images moved the data directory up a level
+    ports:
+      - "127.0.0.1:5432:5432"
+    healthcheck:
+      test: pg_isready -U maru
+      interval: 3s
+      retries: 20
+
+  backend:
+    build: backend
+    environment:
+      DATABASE_URL: postgres://maru:${POSTGRES_PASSWORD}@db:5432/maru
+      JWT_SECRET: ${JWT_SECRET:?copy .env.example to .env first}
+    volumes:
+      - uploads:/data/uploads
+    ports:
+      - "127.0.0.1:8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build: app
+    ports:
+      - "3000:80"
+    depends_on:
+      - backend
+
+volumes:
+  db:
+  uploads:
