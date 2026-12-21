@@ -6,7 +6,7 @@ plugins {
 
 android {
     namespace = "app.maru.maru"
-    compileSdk = flutter.compileSdkVersion
+    compileSdk = 37 // flutter_local_notifications needs more than Flutter's default of 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
