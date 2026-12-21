@@ -55,7 +55,7 @@ pub async fn upload(
     .fetch_one(&mut *tx)
     .await?;
     // Stored under the generated id, so the client-supplied name never touches the filesystem.
-    tokio::fs::write(st.upload_dir.join(info.id.to_string()), &bytes).await?;
+    tokio::fs::write(st.cfg.upload_dir.join(info.id.to_string()), &bytes).await?;
     tx.commit().await?;
     Ok(Json(info))
 }
@@ -75,9 +75,10 @@ pub async fn download(
     match channel {
         Some(channel) => drop(channel_access(&st.db, channel, user).await?),
         None if uploader == user => {}
+        None if is_shared_image(&st, id, user).await? => {}
         None => return Err(AppError::NotFound),
     }
-    let bytes = tokio::fs::read(st.upload_dir.join(id.to_string())).await?;
+    let bytes = tokio::fs::read(st.cfg.upload_dir.join(id.to_string())).await?;
     // Uploads are untrusted: never let a browser render them inline or sniff a type.
     Ok((
         [
@@ -88,4 +89,36 @@ pub async fn download(
         bytes,
     )
         .into_response())
+}
+
+/// Avatars and custom emoji are visible to everyone who shares the workspace.
+async fn is_shared_image(st: &AppState, file: Uuid, user: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM users u JOIN workspace_members a ON a.user_id = u.id
+             JOIN workspace_members b USING (workspace_id)
+             WHERE u.avatar_file = $1 AND b.user_id = $2)
+         OR EXISTS (
+             SELECT 1 FROM custom_emoji e JOIN workspace_members b USING (workspace_id)
+             WHERE e.file_id = $1 AND b.user_id = $2)",
+    )
+    .bind(file)
+    .bind(user)
+    .fetch_one(&st.db)
+    .await?)
+}
+
+/// An unattached image the user uploaded, small enough to show all over the interface.
+pub async fn require_own_image(st: &AppState, file: Uuid, user: Uuid) -> AppResult<()> {
+    let ok: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM files WHERE id = $1 AND uploader_id = $2
+         AND message_id IS NULL AND size <= 2097152
+         AND content_type IN ('image/png', 'image/jpeg', 'image/gif', 'image/webp'))",
+    )
+    .bind(file)
+    .bind(user)
+    .fetch_one(&st.db)
+    .await?;
+    ok.then_some(())
+        .ok_or_else(|| bad("2MB 이하의 PNG, JPG, GIF, WebP 이미지를 선택해 주세요"))
 }

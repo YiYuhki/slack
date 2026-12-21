@@ -3,11 +3,13 @@ use argon2::{
     Argon2, PasswordHasher, PasswordVerifier,
 };
 use axum::{
-    extract::FromRequestParts,
+    extract::{ConnectInfo, FromRequestParts},
     http::{header::AUTHORIZATION, request::Parts},
 };
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
 use uuid::Uuid;
 
 use crate::{
@@ -21,20 +23,83 @@ const TOKEN_DAYS: i64 = 30;
 struct Claims {
     sub: Uuid,
     exp: i64,
+    /// Must match `users.token_version`.
+    #[serde(default)]
+    ver: i32,
 }
 
-pub fn create_token(user: Uuid, secret: &str) -> AppResult<String> {
+pub async fn create_token(st: &AppState, user: Uuid) -> AppResult<String> {
+    let ver = token_version(st, user).await?;
     let exp = (chrono::Utc::now() + chrono::Duration::days(TOKEN_DAYS)).timestamp();
-    let key = EncodingKey::from_secret(secret.as_bytes());
-    encode(&Header::default(), &Claims { sub: user, exp }, &key)
-        .map_err(|e| AppError::Internal(e.into()))
+    let key = EncodingKey::from_secret(st.cfg.jwt_secret.as_bytes());
+    encode(
+        &Header::default(),
+        &Claims {
+            sub: user,
+            exp,
+            ver,
+        },
+        &key,
+    )
+    .map_err(|e| AppError::Internal(e.into()))
 }
 
-pub fn verify_token(token: &str, secret: &str) -> AppResult<Uuid> {
-    let key = DecodingKey::from_secret(secret.as_bytes());
-    decode::<Claims>(token, &key, &Validation::default())
-        .map(|d| d.claims.sub)
-        .map_err(|_| AppError::Unauthorized("다시 로그인해 주세요".into()))
+async fn token_version(st: &AppState, user: Uuid) -> AppResult<i32> {
+    Ok(
+        sqlx::query_scalar("SELECT token_version FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&st.db)
+            .await?,
+    )
+}
+
+pub async fn verify_token(st: &AppState, token: &str) -> AppResult<Uuid> {
+    let expired = || AppError::Unauthorized("다시 로그인해 주세요".into());
+    let key = DecodingKey::from_secret(st.cfg.jwt_secret.as_bytes());
+    let claims = decode::<Claims>(token, &key, &Validation::default())
+        .map_err(|_| expired())?
+        .claims;
+    match token_version(st, claims.sub).await {
+        Ok(ver) if ver == claims.ver => Ok(claims.sub),
+        Ok(_) | Err(AppError::NotFound) => Err(expired()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Fails once `key` has been hit `max` times within the window. Records the attempt.
+pub async fn throttle(st: &AppState, key: &str, max: i64, minutes: i32) -> AppResult<()> {
+    let recent: i64 = sqlx::query_scalar(
+        "WITH hit AS (INSERT INTO throttle (key) VALUES ($1))
+         SELECT count(*) FROM throttle WHERE key = $1 AND at > now() - make_interval(mins => $2)",
+    )
+    .bind(key)
+    .bind(minutes)
+    .fetch_one(&st.db)
+    .await?;
+    if recent >= max {
+        return Err(AppError::TooMany);
+    }
+    Ok(())
+}
+
+pub fn sha256(text: &str) -> String {
+    hex::encode(Sha256::digest(text.as_bytes()))
+}
+
+/// Address of the caller, for rate limits.
+pub struct ClientIp(pub String);
+
+impl FromRequestParts<AppState> for ClientIp {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, st: &AppState) -> Result<Self, AppError> {
+        let forwarded = parts.headers.get("x-real-ip").and_then(|v| v.to_str().ok());
+        if let (true, Some(ip)) = (st.cfg.trust_proxy, forwarded) {
+            return Ok(Self(ip.into()));
+        }
+        let peer = parts.extensions.get::<ConnectInfo<SocketAddr>>();
+        Ok(Self(peer.map(|p| p.0.ip().to_string()).unwrap_or_default()))
+    }
 }
 
 /// Argon2 is deliberately slow, so both functions run off the async workers.
@@ -50,6 +115,10 @@ pub async fn hash_password(password: String) -> AppResult<String> {
 }
 
 pub async fn verify_password(password: String, hash: String) -> AppResult<bool> {
+    // Accounts created through Google have no password.
+    if hash.is_empty() {
+        return Ok(false);
+    }
     tokio::task::spawn_blocking(move || {
         PasswordHash::new(&hash)
             .map(|h| {
@@ -75,6 +144,6 @@ impl FromRequestParts<AppState> for AuthUser {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| AppError::Unauthorized("로그인이 필요합니다".into()))?;
-        verify_token(token, &state.jwt_secret).map(Self)
+        verify_token(state, token).await.map(Self)
     }
 }

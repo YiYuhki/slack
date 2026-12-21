@@ -1,12 +1,15 @@
+pub mod calls;
 mod channels;
 mod files;
-mod messages;
+mod integrations;
+pub mod later;
+pub mod messages;
 mod users;
 mod workspaces;
 
 use axum::{
     extract::DefaultBodyLimit,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Router,
 };
 use sqlx::PgPool;
@@ -14,20 +17,67 @@ use uuid::Uuid;
 
 use crate::{
     error::{bad, AppError, AppResult},
-    ws, AppState,
+    live, AppState,
 };
 
 pub fn router() -> Router<AppState> {
     let api = Router::new()
         .route("/auth/register", post(users::register))
         .route("/auth/login", post(users::login))
+        .route("/config", get(users::server_config))
+        .route("/auth/forgot", post(users::forgot))
+        .route("/auth/reset", post(users::reset))
+        .route("/auth/verify", post(users::verify))
+        .route("/auth/google", post(users::google_start))
+        .route("/auth/google/callback", get(users::google_callback))
+        .route("/auth/google/finish", post(users::google_finish))
+        .route("/me/password", put(users::change_password))
+        .route("/me/avatar", put(users::set_avatar))
+        .route("/me/quiet", put(users::set_quiet))
+        .route("/me/devices", post(users::add_device))
+        .route("/me/devices/{token}", delete(users::remove_device))
         .route("/me", get(users::me).patch(users::update_me))
         .route(
             "/workspaces",
             get(workspaces::list).post(workspaces::create),
         )
         .route("/workspaces/join", post(workspaces::join))
+        .route("/workspaces/{id}", axum::routing::patch(workspaces::rename))
+        .route("/workspaces/{id}/invite", post(workspaces::rotate_invite))
         .route("/workspaces/{id}/members", get(workspaces::members))
+        .route(
+            "/workspaces/{id}/members/{user}",
+            axum::routing::patch(workspaces::set_role).delete(workspaces::remove_member),
+        )
+        .route(
+            "/workspaces/{id}/emoji",
+            get(integrations::list_emoji).post(integrations::add_emoji),
+        )
+        .route(
+            "/workspaces/{id}/emoji/{name}",
+            delete(integrations::delete_emoji),
+        )
+        .route("/workspaces/{id}/scheduled", get(later::list_scheduled))
+        .route("/scheduled/{id}", delete(later::cancel_scheduled))
+        .route(
+            "/workspaces/{id}/reminders",
+            get(later::list_reminders).post(later::remind),
+        )
+        .route("/reminders/{id}", delete(later::delete_reminder))
+        .route("/channels/{id}/scheduled", post(later::schedule))
+        .route("/channels/{id}/notify", put(channels::set_notify))
+        .route(
+            "/channels/{id}/call",
+            post(calls::join)
+                .put(calls::keep_alive)
+                .delete(calls::leave),
+        )
+        .route(
+            "/channels/{id}/webhooks",
+            get(integrations::list_webhooks).post(integrations::create_webhook),
+        )
+        .route("/webhooks/{id}", delete(integrations::delete_webhook))
+        .route("/hooks/{secret}", post(integrations::receive))
         .route(
             "/workspaces/{id}/channels",
             get(channels::list).post(channels::create),
@@ -67,7 +117,7 @@ pub fn router() -> Router<AppState> {
         .route("/files/{id}", get(files::download));
     Router::new()
         .route("/health", get(|| async { "ok" }))
-        .route("/ws", get(ws::handler))
+        .route("/ws", get(live::handler))
         .nest("/api", api)
 }
 
@@ -78,6 +128,24 @@ fn required(value: &str, max: usize, label: &str) -> AppResult<String> {
         return Err(bad(&format!("{label}: 1~{max}자로 입력해 주세요")));
     }
     Ok(value.to_owned())
+}
+
+async fn role_of(db: &PgPool, workspace: Uuid, user: Uuid) -> AppResult<String> {
+    sqlx::query_scalar(
+        "SELECT role FROM workspace_members WHERE workspace_id = $1 AND user_id = $2",
+    )
+    .bind(workspace)
+    .bind(user)
+    .fetch_optional(db)
+    .await?
+    .ok_or(AppError::Forbidden)
+}
+
+async fn require_admin(db: &PgPool, workspace: Uuid, user: Uuid) -> AppResult<()> {
+    match role_of(db, workspace, user).await?.as_str() {
+        "owner" | "admin" => Ok(()),
+        _ => Err(AppError::Forbidden),
+    }
 }
 
 async fn require_workspace(db: &PgPool, workspace: Uuid, user: Uuid) -> AppResult<()> {

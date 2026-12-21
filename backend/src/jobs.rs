@@ -1,0 +1,98 @@
+//! Background work. Rows are claimed with SKIP LOCKED, so every instance can run this.
+use std::time::Duration;
+
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::{
+    error::AppResult,
+    push,
+    routes::{calls, later::Reminder, messages},
+    AppState,
+};
+
+pub async fn run(st: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(2));
+    let mut n = 0u32;
+    loop {
+        tick.tick().await;
+        if let Err(e) = once(&st, n).await {
+            tracing::error!("background job: {e}");
+        }
+        n = n.wrapping_add(1);
+    }
+}
+
+async fn once(st: &AppState, n: u32) -> AppResult<()> {
+    while send_scheduled(st).await? {}
+    while deliver_reminder(st).await? {}
+    if n.is_multiple_of(7) {
+        st.heartbeat().await?;
+        calls::expire(st).await?;
+    }
+    if n.is_multiple_of(30) {
+        for sql in [
+            "DELETE FROM live_events WHERE created_at < now() - interval '1 minute'",
+            "DELETE FROM throttle WHERE at < now() - interval '1 hour'",
+            "DELETE FROM auth_codes WHERE expires_at < now()",
+            "DELETE FROM google_flows WHERE created_at < now() - interval '10 minutes'",
+        ] {
+            sqlx::query(sql).execute(&st.db).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn send_scheduled(st: &AppState) -> AppResult<bool> {
+    let mut tx = st.db.begin().await?;
+    let due: Option<(Uuid, Uuid, Uuid, Option<Uuid>, String)> = sqlx::query_as(
+        "SELECT id, user_id, channel_id, parent_id, body FROM scheduled_messages
+         WHERE send_at <= now() ORDER BY send_at LIMIT 1 FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((id, user, channel, parent, body)) = due else {
+        return Ok(false);
+    };
+    let new = messages::New {
+        parent_id: parent,
+        ..messages::New::text(channel, user, body)
+    };
+    // For example the author has left the channel since. Dropping it beats retrying forever.
+    if let Err(e) = messages::create(st, new).await {
+        tracing::warn!("scheduled message {id} not sent: {e}");
+    }
+    sqlx::query("DELETE FROM scheduled_messages WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    st.publish(&[user], json!({ "type": "scheduled_changed" }))
+        .await?;
+    Ok(true)
+}
+
+async fn deliver_reminder(st: &AppState) -> AppResult<bool> {
+    let due: Option<(Uuid, Uuid)> = sqlx::query_as(
+        "UPDATE reminders SET delivered = true WHERE id = (
+             SELECT id FROM reminders WHERE NOT delivered AND remind_at <= now()
+             ORDER BY remind_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING id, user_id",
+    )
+    .fetch_optional(&st.db)
+    .await?;
+    let Some((id, user)) = due else {
+        return Ok(false);
+    };
+    let r = Reminder::load(st, id).await?;
+    let note = push::Note {
+        workspace_id: r.workspace_id,
+        channel_id: r.channel_id,
+        title: "리마인더".into(),
+        body: r.body.clone(),
+    };
+    st.publish(&[user], json!({ "type": "reminder", "reminder": r }))
+        .await?;
+    push::notify(st, vec![user], note);
+    Ok(true)
+}

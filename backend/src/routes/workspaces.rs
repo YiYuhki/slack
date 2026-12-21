@@ -1,16 +1,16 @@
 use axum::{
     extract::{Path, State},
+    http::StatusCode,
     Json,
 };
-use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{require_workspace, required};
+use super::{require_admin, require_workspace, required, role_of, users::random_token};
 use crate::{
-    auth::AuthUser,
-    error::{AppError, AppResult},
+    auth::{throttle, AuthUser},
+    error::{bad, AppError, AppResult},
     AppState,
 };
 
@@ -47,11 +47,7 @@ pub async fn create(
     Json(req): Json<Create>,
 ) -> AppResult<Json<Workspace>> {
     let name = required(&req.name, 80, "워크스페이스 이름")?;
-    let code: String = rand::thread_rng()
-        .sample_iter(&Alphanumeric)
-        .take(16)
-        .map(char::from)
-        .collect();
+    let code = random_token(16);
     let mut tx = st.db.begin().await?;
     let ws: Workspace = sqlx::query_as(
         "INSERT INTO workspaces (name, invite_code) VALUES ($1, $2)
@@ -94,6 +90,7 @@ pub async fn join(
     AuthUser(user): AuthUser,
     Json(req): Json<Join>,
 ) -> AppResult<Json<Workspace>> {
+    throttle(&st, &format!("join:{user}"), 20, 15).await?;
     let mut tx = st.db.begin().await?;
     let ws: Workspace =
         sqlx::query_as("SELECT id, name, invite_code FROM workspaces WHERE invite_code = $1")
@@ -134,10 +131,10 @@ pub struct Member {
     display_name: String,
     email: String,
     avatar_color: i32,
+    avatar_file: Option<Uuid>,
     status_emoji: String,
     status_text: String,
     role: String,
-    #[sqlx(default)]
     online: bool,
 }
 
@@ -147,16 +144,154 @@ pub async fn members(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Vec<Member>>> {
     require_workspace(&st.db, id, user).await?;
-    let mut rows: Vec<Member> = sqlx::query_as(
-        "SELECT u.id, u.display_name, u.email, u.avatar_color, u.status_emoji, u.status_text, m.role
+    let rows = sqlx::query_as(
+        "SELECT u.id, u.display_name, u.email, u.avatar_color, u.avatar_file, u.status_emoji,
+                u.status_text, m.role,
+                EXISTS (SELECT 1 FROM live_users l WHERE l.user_id = u.id) AS online
          FROM workspace_members m JOIN users u ON u.id = m.user_id
          WHERE m.workspace_id = $1 ORDER BY u.display_name, u.id",
     )
     .bind(id)
     .fetch_all(&st.db)
     .await?;
-    for m in &mut rows {
-        m.online = st.hub.is_online(m.id);
-    }
     Ok(Json(rows))
+}
+
+pub async fn rename(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Create>,
+) -> AppResult<StatusCode> {
+    require_admin(&st.db, id, user).await?;
+    sqlx::query("UPDATE workspaces SET name = $2 WHERE id = $1")
+        .bind(id)
+        .bind(required(&req.name, 80, "워크스페이스 이름")?)
+        .execute(&st.db)
+        .await?;
+    st.emit_workspace(id, json!({ "type": "workspaces_changed" }))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replaces the invite code; the old one stops working at once.
+pub async fn rotate_invite(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<Uuid>,
+) -> AppResult<StatusCode> {
+    require_admin(&st.db, id, user).await?;
+    new_invite(&st, id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn new_invite(st: &AppState, id: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE workspaces SET invite_code = $2 WHERE id = $1")
+        .bind(id)
+        .bind(random_token(16))
+        .execute(&st.db)
+        .await?;
+    st.emit_workspace(id, json!({ "type": "workspaces_changed" }))
+        .await
+}
+
+#[derive(Deserialize)]
+pub struct SetRole {
+    role: String,
+}
+
+/// Only the owner changes roles. Naming a new owner makes the old one an admin.
+pub async fn set_role(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((id, target)): Path<(Uuid, Uuid)>,
+    Json(req): Json<SetRole>,
+) -> AppResult<StatusCode> {
+    if role_of(&st.db, id, user).await? != "owner" {
+        return Err(AppError::Forbidden);
+    }
+    if !["owner", "admin", "member"].contains(&req.role.as_str()) {
+        return Err(bad("알 수 없는 역할입니다"));
+    }
+    if target == user {
+        return Err(bad(
+            "소유자는 다른 멤버에게 소유권을 넘겨야 역할을 바꿀 수 있습니다",
+        ));
+    }
+    let mut tx = st.db.begin().await?;
+    if req.role == "owner" {
+        // Conditional, so two concurrent transfers cannot leave two owners.
+        let demoted = sqlx::query(
+            "UPDATE workspace_members SET role = 'admin'
+             WHERE workspace_id = $1 AND user_id = $2 AND role = 'owner'",
+        )
+        .bind(id)
+        .bind(user)
+        .execute(&mut *tx)
+        .await?;
+        if demoted.rows_affected() == 0 {
+            return Err(AppError::Forbidden);
+        }
+    }
+    let n = sqlx::query(
+        "UPDATE workspace_members SET role = $3 WHERE workspace_id = $1 AND user_id = $2",
+    )
+    .bind(id)
+    .bind(target)
+    .bind(req.role)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if n == 0 {
+        return Err(AppError::NotFound);
+    }
+    tx.commit().await?;
+    st.emit_workspace(id, json!({ "type": "members_changed" }))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Removes someone, or leaves when `target` is the caller. DM memberships stay (their history
+/// is waiting if the person returns) but give no access without workspace membership.
+pub async fn remove_member(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((id, target)): Path<(Uuid, Uuid)>,
+) -> AppResult<StatusCode> {
+    let mine = role_of(&st.db, id, user).await?;
+    let theirs = role_of(&st.db, id, target)
+        .await
+        .map_err(|_| AppError::NotFound)?;
+    if theirs == "owner" {
+        return Err(bad(
+            "소유자는 내보낼 수 없습니다. 먼저 소유권을 넘겨 주세요",
+        ));
+    }
+    let allowed = target == user || mine == "owner" || (mine == "admin" && theirs == "member");
+    if !allowed {
+        return Err(AppError::Forbidden);
+    }
+    let mut tx = st.db.begin().await?;
+    sqlx::query(
+        "DELETE FROM channel_members cm USING channels c
+         WHERE c.id = cm.channel_id AND c.workspace_id = $1 AND c.kind <> 'dm' AND cm.user_id = $2",
+    )
+    .bind(id)
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    if target != user {
+        new_invite(&st, id).await?; // they know the current code
+    }
+    st.publish(&[target], json!({ "type": "workspaces_changed" }))
+        .await?;
+    st.emit_workspace(id, json!({ "type": "members_changed" }))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

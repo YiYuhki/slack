@@ -24,6 +24,8 @@ pub struct Channel {
     is_default: bool,
     starred: bool,
     last_read_at: DateTime<Utc>,
+    notify: String,
+    call_user_ids: Vec<Uuid>,
     unread_count: i64,
     mention_count: i64,
     /// Everyone in the conversation; only filled for DMs.
@@ -32,7 +34,8 @@ pub struct Channel {
 
 /// `$1` workspace, `$2` user, `$3` optional single channel.
 const MY_CHANNELS: &str = "
-    SELECT c.id, c.kind, c.name, c.topic, c.is_default, cm.starred, cm.last_read_at,
+    SELECT c.id, c.kind, c.name, c.topic, c.is_default, cm.starred, cm.last_read_at, cm.notify,
+        ARRAY(SELECT user_id FROM call_participants p WHERE p.channel_id = c.id) AS call_user_ids,
         (SELECT count(*) FROM messages m
          WHERE m.channel_id = c.id AND (m.parent_id IS NULL OR m.broadcast)
            AND m.created_at > cm.last_read_at AND m.user_id <> $2 AND NOT m.deleted) AS unread_count,
@@ -156,7 +159,8 @@ pub async fn create(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
-    st.hub.send(&[user], &json!({ "type": "channels_changed" }));
+    st.publish(&[user], json!({ "type": "channels_changed" }))
+        .await?;
     load(&st, ws, user, id).await
 }
 
@@ -266,7 +270,8 @@ pub async fn open_dm(
     };
     tx.commit().await?;
     if created.is_some() {
-        st.hub.send(&users, &json!({ "type": "channels_changed" }));
+        st.publish(&users, json!({ "type": "channels_changed" }))
+            .await?;
     }
     load(&st, ws, user, id).await
 }
@@ -280,7 +285,8 @@ async fn insert_members(st: &AppState, channel: Uuid, users: &[Uuid]) -> AppResu
     .bind(users)
     .execute(&st.db)
     .await?;
-    st.hub.send(users, &json!({ "type": "channels_changed" }));
+    st.publish(users, json!({ "type": "channels_changed" }))
+        .await?;
     Ok(())
 }
 
@@ -309,7 +315,8 @@ pub async fn leave(
         .bind(user)
         .execute(&st.db)
         .await?;
-    st.hub.send(&[user], &json!({ "type": "channels_changed" }));
+    st.publish(&[user], json!({ "type": "channels_changed" }))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -357,8 +364,8 @@ pub async fn mark_read(
     .execute(&st.db)
     .await?;
     // Clears the badge on the user's other devices.
-    st.hub
-        .send(&[user], &json!({ "type": "read", "channel_id": id }));
+    st.publish(&[user], json!({ "type": "read", "channel_id": id }))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -380,7 +387,34 @@ pub async fn star(
         .bind(req.value)
         .execute(&st.db)
         .await?;
-    st.hub.send(&[user], &json!({ "type": "channels_changed" }));
+    st.publish(&[user], json!({ "type": "channels_changed" }))
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct Notify {
+    level: String,
+}
+
+pub async fn set_notify(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Notify>,
+) -> AppResult<StatusCode> {
+    require_member(&st.db, id, user).await?;
+    if !["all", "mentions", "none"].contains(&req.level.as_str()) {
+        return Err(bad("알 수 없는 알림 설정입니다"));
+    }
+    sqlx::query("UPDATE channel_members SET notify = $3 WHERE channel_id = $1 AND user_id = $2")
+        .bind(id)
+        .bind(user)
+        .bind(req.level)
+        .execute(&st.db)
+        .await?;
+    st.publish(&[user], json!({ "type": "channels_changed" }))
+        .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

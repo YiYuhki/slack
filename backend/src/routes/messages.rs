@@ -12,11 +12,11 @@ use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
-use super::{channel_access, require_member, require_workspace};
+use super::{channel_access, integrations, require_member, require_workspace};
 use crate::{
     auth::AuthUser,
     error::{bad, AppError, AppResult},
-    AppState,
+    net, push, AppState,
 };
 
 #[derive(Serialize, sqlx::FromRow)]
@@ -39,11 +39,14 @@ pub struct Reaction {
 
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Message {
-    id: Uuid,
-    channel_id: Uuid,
-    user_id: Uuid,
-    parent_id: Option<Uuid>,
-    body: String,
+    pub id: Uuid,
+    pub channel_id: Uuid,
+    pub user_id: Uuid,
+    pub parent_id: Option<Uuid>,
+    pub body: String,
+    /// Set when an integration posted it; `user_id` is then whoever set that up.
+    bot_name: Option<String>,
+    previews: serde_json::Value,
     broadcast: bool,
     pinned: bool,
     deleted: bool,
@@ -115,12 +118,18 @@ async fn actionable(st: &AppState, id: Uuid, user: Uuid) -> AppResult<Message> {
     Ok(msg)
 }
 
+/// At most one of these; none means the latest messages.
 #[derive(Deserialize)]
 pub struct Page {
     before: Option<Uuid>,
+    after: Option<Uuid>,
+    around: Option<Uuid>,
 }
 
-/// Newest page first in time, returned oldest-to-newest. Fewer than 50 rows means the start.
+const PAGE: i64 = 50;
+
+/// Always returned oldest to newest. A page shorter than 50 means that end was reached;
+/// `around` returns up to 25 on each side of the message, plus the message itself.
 pub async fn list(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
@@ -128,19 +137,62 @@ pub async fn list(
     Query(page): Query<Page>,
 ) -> AppResult<Json<Vec<Message>>> {
     channel_access(&st.db, channel, user).await?;
+    let rows = match page {
+        Page {
+            around: Some(id), ..
+        } => {
+            let mut rows = older(&st, channel, Some(id), PAGE / 2).await?;
+            rows.extend(newer(&st, channel, id, ">=", PAGE / 2 + 1).await?);
+            rows
+        }
+        Page {
+            after: Some(id), ..
+        } => newer(&st, channel, id, ">", PAGE).await?,
+        Page { before, .. } => older(&st, channel, before, PAGE).await?,
+    };
+    Ok(Json(hydrate(&st.db, rows).await?))
+}
+
+async fn older(
+    st: &AppState,
+    channel: Uuid,
+    before: Option<Uuid>,
+    limit: i64,
+) -> AppResult<Vec<Message>> {
     let mut rows: Vec<Message> = sqlx::query_as(
         "SELECT * FROM messages
          WHERE channel_id = $1 AND (parent_id IS NULL OR broadcast)
            AND ($2::uuid IS NULL OR
                 (created_at, id) < (SELECT created_at, id FROM messages WHERE id = $2))
-         ORDER BY created_at DESC, id DESC LIMIT 50",
+         ORDER BY created_at DESC, id DESC LIMIT $3",
     )
     .bind(channel)
-    .bind(page.before)
+    .bind(before)
+    .bind(limit)
     .fetch_all(&st.db)
     .await?;
     rows.reverse();
-    Ok(Json(hydrate(&st.db, rows).await?))
+    Ok(rows)
+}
+
+async fn newer(
+    st: &AppState,
+    channel: Uuid,
+    from: Uuid,
+    op: &str,
+    limit: i64,
+) -> AppResult<Vec<Message>> {
+    Ok(sqlx::query_as(&format!(
+        "SELECT * FROM messages
+         WHERE channel_id = $1 AND (parent_id IS NULL OR broadcast)
+           AND (created_at, id) {op} (SELECT created_at, id FROM messages WHERE id = $2)
+         ORDER BY created_at, id LIMIT $3"
+    ))
+    .bind(channel)
+    .bind(from)
+    .bind(limit)
+    .fetch_all(&st.db)
+    .await?)
 }
 
 pub async fn thread(
@@ -160,7 +212,7 @@ pub async fn thread(
     Ok(Json(hydrate(&st.db, rows).await?))
 }
 
-fn check_body(body: &str) -> AppResult<&str> {
+pub fn check_body(body: &str) -> AppResult<&str> {
     let body = body.trim();
     if body.chars().count() > 12_000 {
         return Err(bad("메시지는 12,000자까지 보낼 수 있습니다"));
@@ -228,19 +280,54 @@ pub async fn send(
     Path(channel): Path<Uuid>,
     Json(req): Json<Send>,
 ) -> AppResult<Json<Message>> {
-    require_member(&st.db, channel, user).await?;
-    let body = check_body(&req.body)?;
-    if body.is_empty() && req.file_ids.is_empty() {
+    let new = New {
+        parent_id: req.parent_id,
+        broadcast: req.broadcast,
+        file_ids: req.file_ids,
+        ..New::text(channel, user, req.body)
+    };
+    Ok(Json(create(&st, new).await?))
+}
+
+pub struct New {
+    pub channel_id: Uuid,
+    pub user_id: Uuid,
+    pub body: String,
+    pub parent_id: Option<Uuid>,
+    pub broadcast: bool,
+    pub file_ids: Vec<Uuid>,
+    pub bot_name: Option<String>,
+}
+
+impl New {
+    pub fn text(channel_id: Uuid, user_id: Uuid, body: String) -> Self {
+        Self {
+            channel_id,
+            user_id,
+            body,
+            parent_id: None,
+            broadcast: false,
+            file_ids: vec![],
+            bot_name: None,
+        }
+    }
+}
+
+/// The single way a message comes into being, whoever or whatever wrote it.
+pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
+    let access = require_member(&st.db, new.channel_id, new.user_id).await?;
+    let body = check_body(&new.body)?;
+    if body.is_empty() && new.file_ids.is_empty() {
         return Err(bad("메시지를 입력해 주세요"));
     }
     let mut tx = st.db.begin().await?;
-    if let Some(parent) = req.parent_id {
+    if let Some(parent) = new.parent_id {
         let updated = sqlx::query(
             "UPDATE messages SET reply_count = reply_count + 1, last_reply_at = now()
              WHERE id = $1 AND channel_id = $2 AND parent_id IS NULL AND NOT deleted",
         )
         .bind(parent)
-        .bind(channel)
+        .bind(new.channel_id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -249,32 +336,35 @@ pub async fn send(
         }
     }
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO messages (channel_id, user_id, parent_id, body, broadcast)
-         VALUES ($1, $2, $3, $4, $5) RETURNING id",
+        "INSERT INTO messages (channel_id, user_id, parent_id, body, broadcast, bot_name)
+         VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
     )
-    .bind(channel)
-    .bind(user)
-    .bind(req.parent_id)
+    .bind(new.channel_id)
+    .bind(new.user_id)
+    .bind(new.parent_id)
     .bind(body)
-    .bind(req.broadcast && req.parent_id.is_some())
+    .bind(new.broadcast && new.parent_id.is_some())
+    .bind(&new.bot_name)
     .fetch_one(&mut *tx)
     .await?;
-    if !req.file_ids.is_empty() {
+    if !new.file_ids.is_empty() {
         let attached = sqlx::query(
-            "UPDATE files SET message_id = $1
-             WHERE id = ANY($2) AND uploader_id = $3 AND message_id IS NULL",
+            "UPDATE files f SET message_id = $1
+             WHERE id = ANY($2) AND uploader_id = $3 AND message_id IS NULL
+               AND NOT EXISTS (SELECT 1 FROM users WHERE avatar_file = f.id)
+               AND NOT EXISTS (SELECT 1 FROM custom_emoji WHERE file_id = f.id)",
         )
         .bind(id)
-        .bind(&req.file_ids)
-        .bind(user)
+        .bind(&new.file_ids)
+        .bind(new.user_id)
         .execute(&mut *tx)
         .await?
         .rows_affected();
-        if attached as usize != req.file_ids.len() {
+        if attached as usize != new.file_ids.len() {
             return Err(bad("첨부할 수 없는 파일입니다"));
         }
     }
-    store_mentions(&mut tx, id, channel, body).await?;
+    store_mentions(&mut tx, id, new.channel_id, body).await?;
     tx.commit().await?;
 
     let msg = load(&st.db, id).await?;
@@ -283,15 +373,118 @@ pub async fn send(
             .bind(id)
             .fetch_all(&st.db)
             .await?;
+    let notify = recipients(st, &msg).await?;
     st.emit_channel(
-        channel,
-        json!({ "type": "message_created", "message": msg, "mentioned": mentioned }),
+        new.channel_id,
+        json!({
+            "type": "message_created", "message": msg, "mentioned": mentioned, "notify": notify,
+        }),
     )
     .await?;
-    if let Some(parent) = req.parent_id {
-        emit_updated(&st, parent).await?;
+    if let Some(parent) = new.parent_id {
+        emit_updated(st, parent).await?;
     }
-    Ok(Json(msg))
+    let (author, channel, text): (String, Option<String>, String) = sqlx::query_as(
+        "SELECT u.display_name, c.name, $3::text FROM users u, channels c
+         WHERE u.id = $1 AND c.id = $2",
+    )
+    .bind(new.user_id)
+    .bind(new.channel_id)
+    .bind(plain(st, &msg.body).await?)
+    .fetch_one(&st.db)
+    .await?;
+    let sender = new.bot_name.clone().unwrap_or_else(|| author.clone());
+    let note = push::Note {
+        workspace_id: access.workspace_id,
+        channel_id: Some(new.channel_id),
+        title: channel.map_or(sender.clone(), |c| format!("{sender} (#{c})")),
+        body: if text.is_empty() {
+            "파일을 보냈습니다".into()
+        } else {
+            text
+        },
+    };
+    push::notify(st, notify, note);
+    if new.bot_name.is_none() {
+        integrations::send_out(st, &msg, author);
+    }
+    add_previews(st, &msg);
+    Ok(msg)
+}
+
+/// Who should be alerted: everyone in a DM, people mentioned or taking part in the thread, and
+/// those who asked for every message; minus muted channels and people in quiet hours.
+async fn recipients(st: &AppState, m: &Message) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar(
+        "SELECT cm.user_id FROM channel_members cm
+         JOIN channels c ON c.id = cm.channel_id
+         JOIN workspace_members wm ON wm.workspace_id = c.workspace_id AND wm.user_id = cm.user_id
+         JOIN users u ON u.id = cm.user_id
+         CROSS JOIN LATERAL (
+             SELECT (floor(extract(epoch FROM now()) / 60)::bigint + u.utc_offset + 1440) % 1440 AS minute
+         ) t
+         WHERE cm.channel_id = $1 AND (cm.user_id <> $2 OR $5) AND cm.notify <> 'none'
+           AND (c.kind = 'dm' OR (cm.notify = 'all' AND $4::uuid IS NULL)
+                OR EXISTS (SELECT 1 FROM mentions n WHERE n.message_id = $3 AND n.user_id = cm.user_id)
+                OR EXISTS (SELECT 1 FROM messages r
+                           WHERE (r.id = $4 OR r.parent_id = $4) AND r.user_id = cm.user_id))
+           AND (u.snooze_until IS NULL OR u.snooze_until < now())
+           AND NOT coalesce(CASE WHEN u.quiet_start <= u.quiet_end
+                    THEN t.minute >= u.quiet_start AND t.minute < u.quiet_end
+                    ELSE t.minute >= u.quiet_start OR t.minute < u.quiet_end END, false)",
+    )
+    .bind(m.channel_id)
+    .bind(m.user_id)
+    .bind(m.id)
+    .bind(m.parent_id)
+    .bind(m.bot_name.is_some()) // a bot's owner did not write the message
+    .fetch_all(&st.db)
+    .await?)
+}
+
+/// Mentions written out as names, for notifications.
+async fn plain(st: &AppState, body: &str) -> AppResult<String> {
+    let ids = parse_mentions(body).users;
+    let names: Vec<(Uuid, String)> =
+        sqlx::query_as("SELECT id, display_name FROM users WHERE id = ANY($1)")
+            .bind(&ids)
+            .fetch_all(&st.db)
+            .await?;
+    let mut text = body.replace("<!channel>", "@채널");
+    for (id, name) in names {
+        text = text.replace(&format!("<@{id}>"), &format!("@{name}"));
+    }
+    Ok(text.chars().take(300).collect())
+}
+
+/// Fetches link previews in the background and updates the message when any are found.
+fn add_previews(st: &AppState, msg: &Message) {
+    let links = net::links(&msg.body);
+    if links.is_empty() {
+        return;
+    }
+    let (st, id, body) = (st.clone(), msg.id, msg.body.clone());
+    tokio::spawn(async move {
+        let mut found = vec![];
+        for url in &links {
+            found.extend(net::preview(&st.untrusted_http, url, st.cfg.allow_private_urls).await);
+        }
+        if found.is_empty() {
+            return;
+        }
+        // Unless the message was edited or deleted meanwhile.
+        let saved = sqlx::query(
+            "UPDATE messages SET previews = $2 WHERE id = $1 AND body = $3 AND NOT deleted",
+        )
+        .bind(id)
+        .bind(json!(found))
+        .bind(body)
+        .execute(&st.db)
+        .await;
+        if saved.is_ok_and(|r| r.rows_affected() > 0) {
+            let _ = emit_updated(&st, id).await;
+        }
+    });
 }
 
 #[derive(Deserialize)]
@@ -306,7 +499,7 @@ pub async fn edit(
     Json(req): Json<Edit>,
 ) -> AppResult<Json<Message>> {
     let msg = actionable(&st, id, user).await?;
-    if msg.user_id != user {
+    if msg.user_id != user || msg.bot_name.is_some() {
         return Err(AppError::Forbidden);
     }
     let body = check_body(&req.body)?;
@@ -314,17 +507,19 @@ pub async fn edit(
         return Err(bad("메시지를 입력해 주세요"));
     }
     let mut tx = st.db.begin().await?;
-    sqlx::query("UPDATE messages SET body = $2, edited_at = now() WHERE id = $1 AND NOT deleted")
+    sqlx::query("UPDATE messages SET body = $2, previews = '[]', edited_at = now() WHERE id = $1 AND NOT deleted")
         .bind(id)
         .bind(body)
         .execute(&mut *tx)
         .await?;
     store_mentions(&mut tx, id, msg.channel_id, body).await?;
     tx.commit().await?;
-    Ok(Json(emit_updated(&st, id).await?))
+    let msg = emit_updated(&st, id).await?;
+    add_previews(&st, &msg);
+    Ok(Json(msg))
 }
 
-/// Authors delete their own messages; workspace owners can delete any.
+/// Authors delete their own messages; workspace admins can delete any.
 /// The row stays as a tombstone so that threads keep their root.
 pub async fn delete(
     State(st): State<AppState>,
@@ -333,21 +528,21 @@ pub async fn delete(
 ) -> AppResult<StatusCode> {
     let msg = actionable(&st, id, user).await?;
     if msg.user_id != user {
-        let owner: bool = sqlx::query_scalar(
+        let admin: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM channels c JOIN workspace_members m USING (workspace_id)
-             WHERE c.id = $1 AND m.user_id = $2 AND m.role = 'owner')",
+             WHERE c.id = $1 AND m.user_id = $2 AND m.role IN ('owner', 'admin'))",
         )
         .bind(msg.channel_id)
         .bind(user)
         .fetch_one(&st.db)
         .await?;
-        if !owner {
+        if !admin {
             return Err(AppError::Forbidden);
         }
     }
     let mut tx = st.db.begin().await?;
     let deleted = sqlx::query(
-        "UPDATE messages SET deleted = true, body = '', pinned = false WHERE id = $1 AND NOT deleted",
+        "UPDATE messages SET deleted = true, body = '', previews = '[]', pinned = false WHERE id = $1 AND NOT deleted",
     )
     .bind(id)
     .execute(&mut *tx)
@@ -374,7 +569,7 @@ pub async fn delete(
     }
     tx.commit().await?;
     for f in &msg.files {
-        if let Err(e) = tokio::fs::remove_file(st.upload_dir.join(f.id.to_string())).await {
+        if let Err(e) = tokio::fs::remove_file(st.cfg.upload_dir.join(f.id.to_string())).await {
             tracing::warn!("removing file {}: {e}", f.id);
         }
     }
@@ -390,6 +585,28 @@ pub struct React {
     emoji: String,
 }
 
+/// A Unicode emoji, or `:name:` of one the message's workspace has added.
+async fn is_emoji(st: &AppState, emoji: &str, message: Uuid) -> AppResult<bool> {
+    if let Some(name) = emoji.strip_prefix(':').and_then(|e| e.strip_suffix(':')) {
+        return Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM custom_emoji e JOIN channels c USING (workspace_id)
+             JOIN messages m ON m.channel_id = c.id WHERE m.id = $1 AND e.name = $2)",
+        )
+        .bind(message)
+        .bind(name)
+        .fetch_one(&st.db)
+        .await?);
+    }
+    Ok(looks_like_emoji(emoji))
+}
+
+fn looks_like_emoji(s: &str) -> bool {
+    // Letters in these blocks, such as the "A" blood type, are emoji.
+    let symbol = |c: char| matches!(c as u32, 0x2100..=0x27bf | 0x1f000..=0x1ffff);
+    let ok = |c: char| symbol(c) || !(c.is_alphabetic() || c.is_whitespace() || c.is_control());
+    s.chars().count() <= 16 && !s.is_ascii() && s.chars().all(ok)
+}
+
 pub async fn react(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
@@ -398,7 +615,7 @@ pub async fn react(
 ) -> AppResult<Json<Message>> {
     actionable(&st, id, user).await?;
     let emoji = req.emoji.trim();
-    if emoji.is_empty() || emoji.chars().count() > 16 || emoji.chars().any(char::is_alphabetic) {
+    if !is_emoji(&st, emoji, id).await? {
         return Err(bad("올바른 이모지가 아닙니다"));
     }
     let removed =
@@ -480,27 +697,32 @@ async fn collect(
     ws: Uuid,
     user: Uuid,
     filter: &str,
-    arg: Option<String>,
 ) -> AppResult<Json<Vec<Message>>> {
     require_workspace(&st.db, ws, user).await?;
-    let sql = format!(
-        "SELECT m.* FROM messages m
-         JOIN channels c ON c.id = m.channel_id AND c.workspace_id = $1
-         JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
-         WHERE NOT m.deleted AND ($3::text IS NULL OR m.body ILIKE $3) AND {filter} LIMIT 100"
-    );
+    let sql = format!("{COLLECT} AND {filter} LIMIT 100");
     let rows = sqlx::query_as(&sql)
         .bind(ws)
         .bind(user)
-        .bind(arg)
         .fetch_all(&st.db)
         .await?;
     Ok(Json(hydrate(&st.db, rows).await?))
 }
 
+const COLLECT: &str = "SELECT m.* FROM messages m
+    JOIN channels c ON c.id = m.channel_id AND c.workspace_id = $1
+    JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
+    WHERE NOT m.deleted";
+
 #[derive(Deserialize)]
 pub struct Search {
+    #[serde(default)]
     q: String,
+    from: Option<Uuid>,
+    channel: Option<Uuid>,
+    after: Option<DateTime<Utc>>,
+    before: Option<DateTime<Utc>>,
+    #[serde(default)]
+    has_file: bool,
 }
 
 /// Substring match: unlike word-based full-text search it works for Korean without a dictionary.
@@ -510,19 +732,29 @@ pub async fn search(
     Path(ws): Path<Uuid>,
     Query(req): Query<Search>,
 ) -> AppResult<Json<Vec<Message>>> {
+    require_workspace(&st.db, ws, user).await?;
     let q = req.q.trim();
-    if q.is_empty() {
-        return Ok(Json(vec![]));
-    }
-    let pattern = format!("%{}%", escape_like(q));
-    collect(
-        &st,
-        ws,
-        user,
-        "true ORDER BY m.created_at DESC",
-        Some(pattern),
-    )
-    .await
+    let rows = sqlx::query_as(&format!(
+        "{COLLECT} AND ($3::text IS NULL OR m.body ILIKE $3 OR EXISTS
+                (SELECT 1 FROM files f WHERE f.message_id = m.id AND f.filename ILIKE $3))
+           AND ($4::uuid IS NULL OR (m.user_id = $4 AND m.bot_name IS NULL))
+           AND ($5::uuid IS NULL OR m.channel_id = $5)
+           AND ($6::timestamptz IS NULL OR m.created_at >= $6)
+           AND ($7::timestamptz IS NULL OR m.created_at < $7)
+           AND (NOT $8 OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id))
+         ORDER BY m.created_at DESC LIMIT 100"
+    ))
+    .bind(ws)
+    .bind(user)
+    .bind((!q.is_empty()).then(|| format!("%{}%", escape_like(q))))
+    .bind(req.from)
+    .bind(req.channel)
+    .bind(req.after)
+    .bind(req.before)
+    .bind(req.has_file)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(hydrate(&st.db, rows).await?))
 }
 
 fn escape_like(q: &str) -> String {
@@ -539,7 +771,7 @@ pub async fn mentions(
     let filter = "m.user_id <> $2 AND EXISTS
         (SELECT 1 FROM mentions n WHERE n.message_id = m.id AND n.user_id = $2)
         ORDER BY m.created_at DESC";
-    collect(&st, ws, user, filter, None).await
+    collect(&st, ws, user, filter).await
 }
 
 pub async fn threads(
@@ -550,7 +782,7 @@ pub async fn threads(
     let filter = "m.reply_count > 0 AND (m.user_id = $2 OR EXISTS
         (SELECT 1 FROM messages r WHERE r.parent_id = m.id AND r.user_id = $2 AND NOT r.deleted))
         ORDER BY m.last_reply_at DESC";
-    collect(&st, ws, user, filter, None).await
+    collect(&st, ws, user, filter).await
 }
 
 pub async fn saved(
@@ -561,7 +793,7 @@ pub async fn saved(
     let filter = "EXISTS
         (SELECT 1 FROM saved_items s WHERE s.message_id = m.id AND s.user_id = $2)
         ORDER BY m.created_at DESC";
-    collect(&st, ws, user, filter, None).await
+    collect(&st, ws, user, filter).await
 }
 
 #[cfg(test)]
@@ -580,6 +812,17 @@ mod tests {
             }
         );
         assert!(parse_mentions("<!channel> hello").everyone);
+    }
+
+    #[test]
+    fn accepts_only_emoji() {
+        for e in ["👍", "❤️", "👨‍👩‍👧‍👦", "🇰🇷", "🅰️", "#️⃣", "🏴󠁧󠁢󠁥󠁮󠁧󠁿"]
+        {
+            assert!(looks_like_emoji(e), "{e}");
+        }
+        for e in ["", "abc", "가", "1", "👍 👍"] {
+            assert!(!looks_like_emoji(e), "{e}");
+        }
     }
 
     #[test]
