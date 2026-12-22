@@ -694,6 +694,13 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     replace(feed?.items);
   }
 
+  /// Every copy of a message that is on some screen.
+  Iterable<Message> _shown(String id) => [
+    for (final h in _histories.values) h.items,
+    thread,
+    feed?.items,
+  ].nonNulls.expand((l) => l).where((m) => m.id == id);
+
   // ---- AI ------------------------------------------------------------------
 
   Json get _locale => {
@@ -755,6 +762,8 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> deleteDoc(String id) => api.delete('/docs/$id');
   Future<List<DocRevision>> docHistory(String id) async =>
       listOf(await api.get('/docs/$id/revisions'), DocRevision.fromJson);
+  Future<String> docRevision(String id, String revision) async =>
+      (await api.get('/docs/$id/revisions/$revision'))['body'];
 
   // ---- later ---------------------------------------------------------------
 
@@ -934,6 +943,14 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         );
       case 'message_updated':
         _apply(Message.fromJson(e['message']));
+      case 'reacted':
+        for (final m in _shown(e['message_id'])) {
+          m.react(e['user_id'], e['emoji'], e['on']);
+        }
+      case 'voted':
+        for (final m in _shown(e['message_id'])) {
+          m.vote(e['user_id'], List<int>.from(e['choices']));
+        }
       case 'read':
         channelById(e['channel_id'])
           ?..unread = 0
@@ -942,7 +959,12 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       case 'typing':
         _setTyping('${e['channel_id']}|${e['parent_id']}', e['user_id']);
       case 'presence':
-        members[e['user_id']]?.online = e['online'];
+        for (final id in e['online']) {
+          members[id]?.online = true;
+        }
+        for (final id in e['offline']) {
+          members[id]?.online = false;
+        }
       case 'call_changed':
         _onCall(e['channel_id'], List<String>.from(e['user_ids']), e['started_by']);
       case 'reminder':

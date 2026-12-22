@@ -379,14 +379,31 @@ class _History extends StatefulWidget {
 class _HistoryState extends State<_History> {
   List<DocRevision>? _items;
   DocRevision? _shown;
+  String _body = '';
 
   @override
   void initState() {
     super.initState();
     final s = context.read<Store>();
-    s.attempt(() async {
-      final items = await s.docHistory(widget.id);
-      if (mounted) setState(() => _items = items);
+    s
+        .attempt(() async {
+          final items = await s.docHistory(widget.id);
+          if (mounted) setState(() => _items = items);
+        })
+        .then((ok) {
+          if (!ok && mounted) Navigator.pop(context);
+        });
+  }
+
+  Future<void> _open(DocRevision r) async {
+    final s = context.read<Store>();
+    await s.attempt(() async {
+      final body = await s.docRevision(widget.id, r.id);
+      if (!mounted) return;
+      setState(() {
+        _shown = r;
+        _body = body;
+      });
     });
   }
 
@@ -405,17 +422,15 @@ class _HistoryState extends State<_History> {
             child: Center(child: CircularProgressIndicator()),
           ),
           [] => const Text('저장된 내용이 없습니다.'),
-          _ when shown != null => SingleChildScrollView(
-            child: SelectableText(shown.body),
-          ),
+          _ when shown != null => SingleChildScrollView(child: SelectableText(_body)),
           final items => ListView(
             shrinkWrap: true,
             children: [
               for (final r in items)
                 ListTile(
                   title: Text(label(r)),
-                  subtitle: Text(r.body, maxLines: 1, overflow: TextOverflow.ellipsis),
-                  onTap: () => setState(() => _shown = r),
+                  subtitle: Text(r.preview, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  onTap: () => _open(r),
                 ),
             ],
           ),
@@ -428,7 +443,7 @@ class _HistoryState extends State<_History> {
             child: const Text('목록'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, shown.body),
+            onPressed: () => Navigator.pop(context, _body),
             child: const Text('이 내용으로 되돌리기'),
           ),
         ] else

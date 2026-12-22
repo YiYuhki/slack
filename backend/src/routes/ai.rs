@@ -56,7 +56,8 @@ pub async fn set_enabled(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Runs one AI request and counts it against the daily limit, unless it fails.
+/// Runs one AI request and counts it against the daily limit, unless the AI was out of reach.
+/// Declined and broken answers count: they cost money too.
 async fn metered<T>(
     st: &AppState,
     ws: Uuid,
@@ -88,7 +89,7 @@ async fn metered<T>(
         return Err(AppError::Limit(text));
     };
     let result = run(ai).await;
-    if result.is_err() {
+    if let Err(AppError::Unavailable(_) | AppError::Internal(_)) = result {
         sqlx::query("UPDATE ai_usage SET used = used - 1 WHERE user_id = $1 AND day = $2")
             .bind(user)
             .bind(day)

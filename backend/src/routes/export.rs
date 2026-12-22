@@ -95,6 +95,10 @@ pub async fn download(
 }
 
 fn entry(name: String) -> ZipEntryBuilder {
+    compressed(name, Compression::Deflate)
+}
+
+fn compressed(name: String, how: Compression) -> ZipEntryBuilder {
     let now = Utc::now();
     let date = ZipDateTimeBuilder::new()
         .year(now.year())
@@ -103,7 +107,7 @@ fn entry(name: String) -> ZipEntryBuilder {
         .hour(now.hour())
         .minute(now.minute())
         .second(now.second());
-    ZipEntryBuilder::new(name.into(), Compression::Deflate).last_modification_date(date.build())
+    ZipEntryBuilder::new(name.into(), how).last_modification_date(date.build())
 }
 
 async fn write(st: &AppState, ws: Uuid, user: Uuid, out: DuplexStream) -> anyhow::Result<()> {
@@ -164,7 +168,9 @@ async fn write(st: &AppState, ws: Uuid, user: Uuid, out: DuplexStream) -> anyhow
                 continue; // deleted since
             };
             let name = format!("{folder}/files/{file}-{}", file_name(&filename));
-            zip.write_entry_whole(entry(name), &bytes).await?;
+            // Pictures, sound and documents hardly shrink; trying would only keep a core busy.
+            zip.write_entry_whole(compressed(name, Compression::Stored), &bytes)
+                .await?;
         }
         let docs: Vec<(Uuid, String)> =
             sqlx::query_as("SELECT id, title FROM docs WHERE channel_id = $1 ORDER BY id")
@@ -197,10 +203,18 @@ fn file_name(name: &str) -> String {
                 c
             }
         })
-        .take(80)
         .collect();
     let safe = safe.trim_matches([' ', '.']);
-    if safe.is_empty() { "_" } else { safe }.to_owned()
+    if safe.is_empty() {
+        return "_".to_owned();
+    }
+    // File systems allow 255 bytes, and an id may be added.
+    let (stem, extension) = match safe.rfind('.') {
+        Some(at) if safe.len() - at <= 12 => safe.split_at(at),
+        _ => (safe, ""),
+    };
+    let end = stem.floor_char_boundary(150);
+    format!("{}{extension}", stem[..end].trim_end())
 }
 
 /// Compared without case, as Windows and macOS do.
@@ -222,6 +236,8 @@ mod tests {
         assert_eq!(file_name("../../etc/passwd"), "_.._etc_passwd");
         assert_eq!(file_name(".."), "_");
         assert_eq!(file_name("보고서 1.pdf"), "보고서 1.pdf");
+        let long = file_name(&format!("{}.pdf", "가".repeat(200)));
+        assert_eq!(long, format!("{}.pdf", "가".repeat(50)));
         let (mut used, id) = (HashSet::new(), Uuid::nil());
         assert_eq!(unique(&mut used, "a", ".txt", id), "a.txt");
         assert_eq!(unique(&mut used, "A", ".txt", id), format!("A-{id}.txt"));

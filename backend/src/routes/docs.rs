@@ -7,7 +7,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{channel_access, require_admin, require_member, required};
@@ -228,7 +228,8 @@ pub async fn delete(
 pub struct Revision {
     id: Uuid,
     user_id: Uuid,
-    body: String,
+    /// How the text begins.
+    preview: String,
     updated_at: DateTime<Utc>,
 }
 
@@ -241,13 +242,29 @@ pub async fn revisions(
     let doc = load(&st, id).await?;
     channel_access(&st.db, doc.channel_id, user).await?;
     let rows = sqlx::query_as(
-        "SELECT id, user_id, body, updated_at FROM doc_revisions
+        "SELECT id, user_id, left(body, 200) AS preview, updated_at FROM doc_revisions
          WHERE doc_id = $1 ORDER BY created_at DESC",
     )
     .bind(id)
     .fetch_all(&st.db)
     .await?;
     Ok(Json(rows))
+}
+
+pub async fn revision(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path((id, revision)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    let doc = load(&st, id).await?;
+    channel_access(&st.db, doc.channel_id, user).await?;
+    let body: String =
+        sqlx::query_scalar("SELECT body FROM doc_revisions WHERE id = $1 AND doc_id = $2")
+            .bind(revision)
+            .bind(id)
+            .fetch_one(&st.db)
+            .await?;
+    Ok(Json(json!({ "body": body })))
 }
 
 #[cfg(test)]

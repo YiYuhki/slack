@@ -121,6 +121,7 @@ class PublicChannel {
 }
 
 class Reaction {
+  Reaction(this.emoji, this.userIds);
   Reaction.fromJson(Json j)
     : emoji = j['emoji'],
       userIds = List<String>.from(j['user_ids']);
@@ -251,11 +252,12 @@ class Doc {
 
 class DocRevision {
   DocRevision.fromJson(Json j)
-    : userId = j['user_id'],
-      body = j['body'],
+    : id = j['id'],
+      userId = j['user_id'],
+      preview = j['preview'],
       updatedAt = _date(j['updated_at'])!;
 
-  final String userId, body;
+  final String id, userId, preview;
   final DateTime updatedAt;
 }
 
@@ -333,4 +335,27 @@ class Message {
   final Poll? poll;
 
   bool get inChannel => parentId == null || broadcast;
+
+  /// Repeating these changes nothing, because the person who acted hears of it twice.
+  void react(String user, String emoji, bool on) {
+    final r = reactions.where((r) => r.emoji == emoji).firstOrNull;
+    if (on && r == null) {
+      reactions.add(Reaction(emoji, [user]));
+    } else if (on && !r!.userIds.contains(user)) {
+      r.userIds.add(user);
+    } else if (!on && r != null) {
+      r.userIds.remove(user);
+      if (r.userIds.isEmpty) reactions.remove(r);
+    }
+  }
+
+  void vote(String user, List<int> choices) {
+    for (final (i, o) in (poll?.options ?? const <PollOption>[]).indexed) {
+      if (!choices.contains(i)) {
+        o.userIds.remove(user);
+      } else if (!o.userIds.contains(user)) {
+        o.userIds.add(user);
+      }
+    }
+  }
 }

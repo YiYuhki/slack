@@ -11,7 +11,7 @@ use anthropic::{
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 
-use crate::error::{AppError, AppResult};
+use crate::error::{bad, AppError, AppResult};
 
 pub struct Ai {
     client: Client,
@@ -84,12 +84,11 @@ impl Ai {
             })?;
         match reply.stop_reason {
             Some(BetaStopReason::EndTurn) => Ok(reply),
-            Some(BetaStopReason::Refusal) => Err(unavailable("AI가 답할 수 없는 내용입니다")),
+            // From here on the request has been billed, which is why it is not `Unavailable`.
+            Some(BetaStopReason::Refusal) => Err(bad("AI가 답할 수 없는 내용입니다")),
             ref other => {
                 tracing::warn!("claude stopped early: {other:?}");
-                Err(unavailable(
-                    "AI가 답을 끝내지 못했습니다. 다시 시도해 주세요",
-                ))
+                Err(bad("AI가 답을 끝내지 못했습니다. 다시 시도해 주세요"))
             }
         }
     }
@@ -111,7 +110,7 @@ impl Ai {
         let reply = self.ask(system, input, output, effort).await?;
         reply.parse_output().map_err(|e| {
             tracing::warn!("claude output: {e}");
-            unavailable("AI가 답을 끝내지 못했습니다. 다시 시도해 주세요")
+            bad("AI가 답을 끝내지 못했습니다. 다시 시도해 주세요")
         })
     }
 }

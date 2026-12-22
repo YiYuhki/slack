@@ -1,7 +1,7 @@
 //! Realtime delivery. Events go through PostgreSQL (a row plus NOTIFY), so any number of
 //! backend instances can run side by side and each delivers to its own sockets.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Mutex,
@@ -36,6 +36,8 @@ pub struct Hub {
     instance: Uuid,
     conns: Mutex<Conns>,
     next_id: AtomicU64,
+    /// Whose presence changed since it was last announced.
+    changed: Mutex<HashSet<Uuid>>,
 }
 
 impl Default for Hub {
@@ -44,6 +46,7 @@ impl Default for Hub {
             instance: Uuid::new_v4(),
             conns: Mutex::default(),
             next_id: AtomicU64::new(0),
+            changed: Mutex::default(),
         }
     }
 }
@@ -185,7 +188,7 @@ impl AppState {
         )
     }
 
-    /// Records the user's local connection state and announces a change of overall presence.
+    /// Records the user's local connection state and notes a change of overall presence.
     async fn sync_presence(&self, user: Uuid) -> AppResult<()> {
         let before = self.is_online(user).await?;
         let sql = if self.hub.is_local(user) {
@@ -200,11 +203,46 @@ impl AppState {
             .await?;
         let online = self.is_online(user).await?;
         if online != before {
-            let event = json!({ "type": "presence", "user_id": user, "online": online });
-            self.emit_peers(user, event).await?;
+            self.hub.changed.lock().unwrap().insert(user);
         }
         Ok(())
     }
+}
+
+/// Tells people who came and went, forever. Changes are collected for a moment: when everybody
+/// reconnects at once, one event each for everyone would be millions.
+pub async fn announce_presence(st: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    loop {
+        tick.tick().await;
+        let changed: Vec<Uuid> = st.hub.changed.lock().unwrap().drain().collect();
+        if changed.is_empty() {
+            continue;
+        }
+        if let Err(e) = presence_events(&st, &changed).await {
+            tracing::warn!("presence: {e}");
+            st.hub.changed.lock().unwrap().extend(changed);
+        }
+    }
+}
+
+async fn presence_events(st: &AppState, users: &[Uuid]) -> AppResult<()> {
+    let by_workspace: Vec<(Uuid, Vec<Uuid>, Vec<Uuid>)> = sqlx::query_as(
+        "SELECT workspace_id,
+                coalesce(array_agg(user_id) FILTER (WHERE online), '{}'),
+                coalesce(array_agg(user_id) FILTER (WHERE NOT online), '{}')
+         FROM (SELECT workspace_id, user_id, user_id IN (SELECT user_id FROM live_users) AS online
+               FROM workspace_members WHERE user_id = ANY($1)) changed
+         GROUP BY workspace_id",
+    )
+    .bind(users)
+    .fetch_all(&st.db)
+    .await?;
+    for (ws, online, offline) in by_workspace {
+        let event = json!({ "type": "presence", "online": online, "offline": offline });
+        st.emit_workspace(ws, event).await?;
+    }
+    Ok(())
 }
 
 /// Forwards published events to local sockets, forever.

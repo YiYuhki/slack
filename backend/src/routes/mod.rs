@@ -62,6 +62,7 @@ pub fn router() -> Router<AppState> {
             get(docs::get).put(docs::save).delete(docs::delete),
         )
         .route("/docs/{id}/revisions", get(docs::revisions))
+        .route("/docs/{id}/revisions/{revision}", get(docs::revision))
         .route("/messages/{id}/vote", post(messages::vote))
         .route("/messages/{id}/poll", put(messages::close_poll))
         .route("/workspaces/{id}/members", get(workspaces::members))

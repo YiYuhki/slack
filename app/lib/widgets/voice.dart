@@ -27,17 +27,19 @@ class _VoiceRecorderState extends State<VoiceRecorder> {
   final _recorder = AudioRecorder();
   final _samples = BytesBuilder();
   final _ended = Completer<void>();
+  late final Future<void> _starting;
   bool _recording = false, _finished = false;
 
   @override
   void initState() {
     super.initState();
-    _start();
+    _starting = _start();
   }
 
   @override
   void dispose() {
-    _recorder.dispose();
+    // Not while it is starting: the microphone would stay on.
+    _starting.whenComplete(_recorder.dispose);
     super.dispose();
   }
 
@@ -47,7 +49,9 @@ class _VoiceRecorderState extends State<VoiceRecorder> {
   Future<void> _start() async {
     final s = context.read<Store>();
     try {
-      if (!await _recorder.hasPermission()) {
+      final allowed = await _recorder.hasPermission();
+      if (!mounted) return; // cancelled meanwhile
+      if (!allowed) {
         s.notices.add('마이크 사용을 허용해야 녹음할 수 있습니다');
         return _finish(null);
       }
@@ -58,15 +62,19 @@ class _VoiceRecorderState extends State<VoiceRecorder> {
           numChannels: 1,
         ),
       );
-      stream.listen((chunk) {
-        _samples.add(chunk);
-        if (_length >= _limit && !_finished) _stop();
-        if (mounted) setState(() => _recording = true);
-      }, onDone: _ended.complete);
+      stream.listen(
+        (chunk) {
+          _samples.add(chunk);
+          if (_length >= _limit && !_finished) _stop();
+          if (mounted) setState(() => _recording = true);
+        },
+        onDone: _ended.complete,
+        onError: (Object e) => debugPrint('record: $e'),
+      );
     } catch (e) {
       // Also errors from the browser, which are not exceptions.
       debugPrint('record: $e');
-      s.notices.add('이 기기에서 녹음을 시작하지 못했습니다');
+      if (mounted) s.notices.add('이 기기에서 녹음을 시작하지 못했습니다');
       _finish(null);
     }
   }
@@ -98,15 +106,6 @@ class _VoiceRecorderState extends State<VoiceRecorder> {
     );
   }
 
-  Future<void> _cancel() async {
-    _finish(null);
-    try {
-      await _recorder.cancel();
-    } catch (e) {
-      debugPrint('record: $e');
-    }
-  }
-
   @override
   Widget build(BuildContext context) => Padding(
     padding: const EdgeInsets.fromLTRB(14, 8, 6, 0),
@@ -117,7 +116,7 @@ class _VoiceRecorderState extends State<VoiceRecorder> {
         Expanded(
           child: Text(_recording ? '녹음 중 ${clockLabel(_length)}' : '마이크를 준비하는 중…'),
         ),
-        TextButton(onPressed: _cancel, child: const Text('취소')),
+        TextButton(onPressed: () => _finish(null), child: const Text('취소')),
         FilledButton(onPressed: _recording ? _stop : null, child: const Text('완료')),
       ],
     ),
@@ -149,7 +148,7 @@ class _VoiceViewState extends State<VoiceView> {
     for (final s in _subscriptions) {
       s.cancel();
     }
-    _player?.dispose();
+    _reset();
     super.dispose();
   }
 
@@ -191,7 +190,8 @@ class _VoiceViewState extends State<VoiceView> {
     await s.attempt(() async {
       try {
         if (_player == null) await _load(s);
-        if (mounted) await _player!.resume();
+        // Another one may have been started while this one was loading.
+        if (mounted && _current == this) await _player!.resume();
       } on AudioPlayerException catch (e) {
         debugPrint('audio: $e');
         s.notices.add('이 기기에서 재생할 수 없는 형식입니다. 저장해서 열어 보세요');

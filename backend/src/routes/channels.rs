@@ -32,20 +32,13 @@ pub struct Channel {
     dm_user_ids: Vec<Uuid>,
 }
 
-/// `$1` workspace, `$2` user, `$3` optional single channel. Counting unread messages stops at
+/// `$1` workspace, `$2` user, `$3` optional single channel. Counting what is unread stops at
 /// 100, which clients show as "99+", so channels nobody reads do not slow the list down.
 const MY_CHANNELS: &str = "
     WITH mine AS (
         SELECT c.*, cm.starred, cm.last_read_at, cm.notify FROM channels c
         JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
         WHERE c.workspace_id = $1 AND ($3::uuid IS NULL OR c.id = $3)
-    ), mentioned AS (
-        SELECT c.id, count(*) AS n FROM mentions x
-        JOIN messages m ON m.id = x.message_id
-        JOIN mine c ON c.id = m.channel_id
-        WHERE x.user_id = $2 AND m.user_id <> $2 AND m.created_at > c.last_read_at
-          AND NOT m.deleted
-        GROUP BY c.id
     )
     SELECT c.id, c.kind, c.name, c.topic, c.is_default, c.starred, c.last_read_at, c.notify,
         ARRAY(SELECT user_id FROM call_participants p WHERE p.channel_id = c.id) AS call_user_ids,
@@ -54,11 +47,14 @@ const MY_CHANNELS: &str = "
             WHERE m.channel_id = c.id AND (m.parent_id IS NULL OR m.broadcast)
               AND m.created_at > c.last_read_at AND m.user_id <> $2 AND NOT m.deleted
             LIMIT 100) unread) AS unread_count,
-        coalesce(x.n, 0) AS mention_count,
+        (SELECT count(*) FROM (
+            SELECT 1 FROM mentions x
+            WHERE x.user_id = $2 AND x.channel_id = c.id AND x.created_at > c.last_read_at
+            LIMIT 100) mentioned) AS mention_count,
         CASE WHEN c.kind = 'dm'
             THEN ARRAY(SELECT user_id FROM channel_members WHERE channel_id = c.id ORDER BY user_id)
             ELSE '{}'::uuid[] END AS dm_user_ids
-    FROM mine c LEFT JOIN mentioned x ON x.id = c.id
+    FROM mine c
     ORDER BY c.is_default DESC, CASE WHEN c.is_default THEN c.id END, c.name NULLS LAST, c.id";
 
 async fn load(st: &AppState, ws: Uuid, user: Uuid, channel: Uuid) -> AppResult<Json<Channel>> {

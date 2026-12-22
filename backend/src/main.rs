@@ -58,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let mut listener = PgListener::connect(&database_url).await?;
     listener.listen("live").await?;
     tokio::spawn(live::listen(state.clone(), listener));
+    tokio::spawn(live::announce_presence(state.clone()));
     tokio::spawn(jobs::run(state.clone()));
 
     // Auth uses a bearer header, never cookies, so a permissive CORS policy is safe.

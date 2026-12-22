@@ -125,4 +125,53 @@ void main() {
     await tester.pumpWidget(const SizedBox());
     await store.logout();
   });
+
+  test('what one person does to a message can be repeated and undone', () {
+    final m = Message.fromJson({
+      ..._message(1),
+      'reactions': [
+        {
+          'emoji': '👍',
+          'user_ids': ['u1'],
+        },
+      ],
+      'poll': {
+        'options': [
+          {
+            'text': 'a',
+            'user_ids': ['u2'],
+          },
+          {'text': 'b', 'user_ids': []},
+        ],
+        'multiple': false,
+        'closed': false,
+      },
+    });
+    for (var i = 0; i < 2; i++) {
+      m
+        ..react('u2', '👍', true)
+        ..react('u1', '👍', false)
+        ..react('u1', '🎉', true)
+        ..vote('u2', [1]);
+      expect(
+        {for (final r in m.reactions) r.emoji: r.userIds},
+        {
+          '👍': ['u2'],
+          '🎉': ['u1'],
+        },
+      );
+      expect(
+        [for (final o in m.poll!.options) o.userIds],
+        [
+          [],
+          ['u2'],
+        ],
+      );
+    }
+    m
+      ..react('u2', '👍', false)
+      ..vote('u2', []);
+    expect(m.reactions, hasLength(1));
+    expect(m.poll!.options.last.userIds, isEmpty);
+  });
 }

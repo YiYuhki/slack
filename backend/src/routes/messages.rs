@@ -8,7 +8,7 @@ use axum::{
 use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use sqlx::{PgConnection, PgPool, QueryBuilder};
 use uuid::Uuid;
 
@@ -189,6 +189,14 @@ async fn emit_updated(st: &AppState, id: Uuid) -> AppResult<Message> {
     Ok(msg)
 }
 
+/// Tells the channel what one person did to a message, not the whole message with everybody's
+/// votes and reactions: in a large channel that adds up. The caller gets the message.
+async fn emit_change(st: &AppState, id: Uuid, event: Value) -> AppResult<Message> {
+    let msg = load(&st.db, id).await?;
+    st.emit_channel(msg.channel_id, event).await?;
+    Ok(msg)
+}
+
 /// Loads a live message the caller may act on (i.e. they are in its channel).
 async fn actionable(st: &AppState, id: Uuid, user: Uuid) -> AppResult<Message> {
     let msg = load(&st.db, id).await?;
@@ -322,24 +330,19 @@ fn parse_mentions(body: &str) -> Mentions {
 }
 
 /// Only people in the channel can be mentioned; others could not open the message.
-async fn store_mentions(
-    conn: &mut PgConnection,
-    message: Uuid,
-    channel: Uuid,
-    body: &str,
-) -> AppResult<()> {
+async fn store_mentions(conn: &mut PgConnection, message: Uuid, body: &str) -> AppResult<()> {
     let m = parse_mentions(body);
     sqlx::query("DELETE FROM mentions WHERE message_id = $1")
         .bind(message)
         .execute(&mut *conn)
         .await?;
     sqlx::query(
-        "INSERT INTO mentions (message_id, user_id)
-         SELECT $1, user_id FROM channel_members
-         WHERE channel_id = $2 AND ($3 OR user_id = ANY($4))",
+        "INSERT INTO mentions (message_id, user_id, channel_id, created_at)
+         SELECT m.id, cm.user_id, m.channel_id, m.created_at
+         FROM messages m JOIN channel_members cm ON cm.channel_id = m.channel_id
+         WHERE m.id = $1 AND cm.user_id <> m.user_id AND ($2 OR cm.user_id = ANY($3))",
     )
     .bind(message)
-    .bind(channel)
     .bind(m.everyone)
     .bind(&m.users)
     .execute(conn)
@@ -482,7 +485,7 @@ pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
             .execute(&mut *tx)
             .await?;
     }
-    store_mentions(&mut tx, id, new.channel_id, body).await?;
+    store_mentions(&mut tx, id, body).await?;
     tx.commit().await?;
 
     let msg = load(&st.db, id).await?;
@@ -648,7 +651,7 @@ pub async fn edit(
         .bind(body)
         .execute(&mut *tx)
         .await?;
-    store_mentions(&mut tx, id, msg.channel_id, body).await?;
+    store_mentions(&mut tx, id, body).await?;
     tx.commit().await?;
     let msg = emit_updated(&st, id).await?;
     add_previews(&st, &msg);
@@ -780,7 +783,10 @@ pub async fn react(
         .execute(&st.db)
         .await?;
     }
-    Ok(Json(emit_updated(&st, id).await?))
+    let event = json!({
+        "type": "reacted", "message_id": id, "user_id": user, "emoji": emoji, "on": removed == 0,
+    });
+    Ok(Json(emit_change(&st, id, event).await?))
 }
 
 #[derive(Deserialize)]
@@ -829,8 +835,15 @@ pub async fn vote(
             .execute(&mut *tx)
             .await?;
     }
+    let choices: Vec<i32> =
+        sqlx::query_scalar("SELECT choice FROM poll_votes WHERE message_id = $1 AND user_id = $2")
+            .bind(id)
+            .bind(user)
+            .fetch_all(&mut *tx)
+            .await?;
     tx.commit().await?;
-    Ok(Json(emit_updated(&st, id).await?))
+    let event = json!({ "type": "voted", "message_id": id, "user_id": user, "choices": choices });
+    Ok(Json(emit_change(&st, id, event).await?))
 }
 
 /// Ends a poll, or opens it again.
@@ -840,6 +853,7 @@ pub async fn close_poll(
     Path(id): Path<Uuid>,
     Json(req): Json<Flag>,
 ) -> AppResult<Json<Message>> {
+    limit_writes(&st, user).await?;
     let msg = actionable(&st, id, user).await?;
     require_control(&st, &msg, user).await?;
     sqlx::query("UPDATE polls SET closed = $2 WHERE message_id = $1")
@@ -861,6 +875,7 @@ pub async fn pin(
     Path(id): Path<Uuid>,
     Json(req): Json<Flag>,
 ) -> AppResult<Json<Message>> {
+    limit_writes(&st, user).await?;
     actionable(&st, id, user).await?;
     sqlx::query("UPDATE messages SET pinned = $2 WHERE id = $1 AND NOT deleted")
         .bind(id)
@@ -1033,7 +1048,7 @@ pub async fn mentions(
     AuthUser(user): AuthUser,
     Path(ws): Path<Uuid>,
 ) -> AppResult<Json<Vec<Message>>> {
-    let filter = "m.user_id <> $2 AND EXISTS
+    let filter = "EXISTS
         (SELECT 1 FROM mentions n WHERE n.message_id = m.id AND n.user_id = $2)
         ORDER BY m.created_at DESC";
     collect(&st, ws, user, filter).await
