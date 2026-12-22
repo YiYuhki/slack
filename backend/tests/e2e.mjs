@@ -373,6 +373,34 @@ test('nobody joins a workspace that is being closed', async () => {
   await closed;
 });
 
+test('short words are found', async () => {
+  const p = await person('Finder');
+  const w = await p.api('POST', '/workspaces', { name: 'Words' });
+  const [c] = await p.api('GET', `/workspaces/${w.id}/channels`);
+  const bodies = ['내일 회의 있어요', 'OK 좋아요', '할인 50% 행사', '의\n회', 'a_b', '회'];
+  for (const body of bodies) await p.api('POST', `/channels/${c.id}/messages`, { body });
+  const found = async (q) =>
+    (await p.api('GET', `/workspaces/${w.id}/search?q=${encodeURIComponent(q)}`))
+      .map((m) => m.body)
+      .sort();
+  assert.deepEqual(await found('회의'), ['내일 회의 있어요']);
+  assert.deepEqual(await found('ok'), ['OK 좋아요']);
+  assert.deepEqual(await found('Ok'), ['OK 좋아요']);
+  assert.deepEqual(await found('0%'), ['할인 50% 행사']);
+  assert.deepEqual(await found('a_'), ['a_b']);
+  assert.deepEqual(await found('%%'), []);
+  assert.deepEqual(await found('__'), []);
+  assert.deepEqual(await found('의\n'), ['내일 회의 있어요', '의\n회']); // trimmed to one letter
+  assert.deepEqual(await found('회'), ['내일 회의 있어요', '의\n회', '회']);
+  assert.deepEqual(await found('일 '), ['내일 회의 있어요']);
+  assert.deepEqual(await found('회의 있'), ['내일 회의 있어요']);
+  // An edit is found by its new words only.
+  const [first] = await p.api('GET', `/channels/${c.id}/messages`);
+  await p.api('PATCH', `/messages/${first.id}`, { body: '모레 모임 있어요' });
+  assert.deepEqual(await found('회의'), []);
+  assert.deepEqual(await found('모임'), ['모레 모임 있어요']);
+});
+
 test('lists of messages come in pages', async () => {
   const p = await person('Collector');
   const q = await person('Caller');

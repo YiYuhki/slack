@@ -1074,7 +1074,16 @@ pub async fn matches(
             sql.push(format!(" AND {in_files})"));
         }
         match (&pattern, place) {
-            (Some(p), 0) => sql.push(" AND m.body ILIKE ").push_bind(p),
+            (Some(p), 0) => {
+                sql.push(" AND m.body ILIKE ").push_bind(p);
+                // Too short for the trigram index; see the migration that adds this one.
+                if q.chars().count() == 2 {
+                    sql.push(" AND bigrams(m.body) @> ARRAY[lower(")
+                        .push_bind(q)
+                        .push(")]");
+                }
+                &mut sql
+            }
             (Some(p), _) => sql
                 .push(" AND m.id IN (SELECT message_id FROM files WHERE filename ILIKE ")
                 .push_bind(p)
