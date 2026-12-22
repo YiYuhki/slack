@@ -72,19 +72,23 @@ class Notifier {
   /// Browsers only allow this in response to a click.
   Future<void> requestPermission() async {
     if (!await (_ready ??= _initialize())) return;
-    if (_pushReady) await FirebaseMessaging.instance.requestPermission();
-    await _local
-        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
-        ?.requestNotificationsPermission();
-    await _local
-        .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
-        ?.requestPermissions(alert: true, badge: true, sound: true);
-    await _local
-        .resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()
-        ?.requestPermissions(alert: true, badge: true, sound: true);
-    await _local
-        .resolvePlatformSpecificImplementation<WebFlutterLocalNotificationsPlugin>()
-        ?.requestNotificationsPermission();
+    try {
+      if (_pushReady) await FirebaseMessaging.instance.requestPermission();
+      await _local
+          .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+          ?.requestNotificationsPermission();
+      await _local
+          .resolvePlatformSpecificImplementation<IOSFlutterLocalNotificationsPlugin>()
+          ?.requestPermissions(alert: true, badge: true, sound: true);
+      await _local
+          .resolvePlatformSpecificImplementation<MacOSFlutterLocalNotificationsPlugin>()
+          ?.requestPermissions(alert: true, badge: true, sound: true);
+      await _local
+          .resolvePlatformSpecificImplementation<WebFlutterLocalNotificationsPlugin>()
+          ?.requestNotificationsPermission();
+    } catch (e) {
+      debugPrint('permission not requested: $e'); // e.g. the question is still open
+    }
   }
 
   Future<void> show(

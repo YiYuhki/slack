@@ -321,8 +321,13 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     }
     notifyListeners();
     // Browsers ask only after a click: right after signing in, or in the settings.
-    if (!kIsWeb || !booting) await notifier.requestPermission();
-    notifier.registerForPush(this);
+    unawaited(_setUpNotifications(ask: !kIsWeb || !booting));
+  }
+
+  /// Not part of starting up, which must not wait until the system's question is answered.
+  Future<void> _setUpNotifications({required bool ask}) async {
+    if (ask) await notifier.requestPermission();
+    await notifier.registerForPush(this);
   }
 
   void _resetWorkspace() {
