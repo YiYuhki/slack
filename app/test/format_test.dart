@@ -1,6 +1,9 @@
+import 'dart:typed_data';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maru/format.dart';
 import 'package:maru/models.dart';
+import 'package:maru/wav.dart';
 
 const id = '0198f000-0000-7000-8000-000000000001';
 const id2 = '0198f000-0000-7000-8000-000000000002';
@@ -42,5 +45,22 @@ void main() {
     expect(encode('@Annex a@Ann @채널'), '@Annex a@Ann <!channel>');
     expect(encode('@Ann', {'Ann': id2}), '<@$id2>');
     expect(decodeMentions('<@$id> <!channel>', (_) => 'Ann'), '@Ann @채널');
+  });
+
+  test('a caret stays with its text when others edit', () {
+    expect(moveCaret('ab', 'xxab', 1), 3); // before it
+    expect(moveCaret('ab', 'abxx', 1), 1); // after it
+    expect(moveCaret('abcd', 'ad', 2), 1); // around it
+    expect(moveCaret('', 'abc', 0), 0);
+    expect(moveCaret('aa', 'aaa', 2), 2);
+  });
+
+  test('voice messages are valid WAV files', () {
+    final file = wavFile(Uint8List(bytesPerSecond));
+    final header = ByteData.sublistView(file);
+    expect(String.fromCharCodes(file.take(4)), 'RIFF');
+    expect(String.fromCharCodes(file.sublist(36, 40)), 'data');
+    expect(header.getUint32(4, Endian.little), file.length - 8);
+    expect(header.getUint32(40, Endian.little), file.length - 44);
   });
 }

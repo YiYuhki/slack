@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
 
 import '../store.dart';
+import 'ai.dart';
 import 'common.dart';
 import 'composer.dart';
 import 'file_drop.dart';
@@ -36,6 +37,17 @@ class _ThreadPanelState extends State<ThreadPanel> {
                 : '${channel.isDm ? '' : '#'}${s.titleOf(channel)}',
             onBack: wide ? null : s.closeThread,
             actions: [
+              if (s.aiOn && replies.isNotEmpty)
+                PopupMenuButton<void Function(BuildContext, AiRange)>(
+                  tooltip: 'AI',
+                  icon: const Icon(Icons.auto_awesome_outlined),
+                  onSelected: (show) =>
+                      show(context, AiRange(root!.channelId, thread: root.id)),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(value: showSummary, child: Text('스레드 요약')),
+                    PopupMenuItem(value: showTasks, child: Text('할 일 찾기')),
+                  ],
+                ),
               if (wide)
                 IconButton(
                   tooltip: '닫기',

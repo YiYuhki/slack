@@ -43,6 +43,23 @@ Future<void> confirmRotateInvite(BuildContext context) async {
   });
 }
 
+Future<void> exportWorkspace(BuildContext context) async {
+  final s = context.read<Store>();
+  final ok = await confirm(
+    context,
+    '데이터를 내보낼까요?',
+    '내려받기',
+    note:
+        '공개 채널과 내가 참여 중인 비공개 채널의 메시지, 파일, 문서를 ZIP 파일 하나로 받습니다. '
+        '다이렉트 메시지는 들어 있지 않습니다.',
+  );
+  if (!ok) return;
+  await s.attempt(() async {
+    // In the same tab, because browsers block new ones that do not open right on the click.
+    await openLink('${await s.export()}', window: '_self');
+  });
+}
+
 Future<void> confirmLeaveWorkspace(BuildContext context) async {
   final s = context.read<Store>();
   if (!await confirm(context, '${s.workspace!.name}에서 나갈까요?', '나가기')) return;

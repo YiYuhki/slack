@@ -72,7 +72,12 @@ class Api {
     throw ApiException(res.statusCode, message);
   }
 
-  Future<dynamic> call(String method, String path, [Object? body]) async {
+  Future<dynamic> call(
+    String method,
+    String path, [
+    Object? body,
+    Duration timeout = const Duration(seconds: 60),
+  ]) async {
     final res = await _guard(() async {
       final req = http.Request(method, Uri.parse('$apiBase/api$path'))
         ..headers.addAll(_auth);
@@ -81,12 +86,16 @@ class Api {
         req.body = jsonEncode(body);
       }
       return http.Response.fromStream(await _client.send(req));
-    });
+    }, timeout: timeout);
     return res.bodyBytes.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
   }
 
   Future<dynamic> get(String path) => call('GET', path);
   Future<dynamic> post(String path, [Object? body]) => call('POST', path, body);
+
+  /// For answers that take a model some thought.
+  Future<dynamic> ai(String path, Object body) =>
+      call('POST', path, body, const Duration(minutes: 5));
   Future<dynamic> put(String path, Object body) => call('PUT', path, body);
   Future<dynamic> patch(String path, Object body) => call('PATCH', path, body);
   Future<dynamic> delete(String path) => call('DELETE', path);
@@ -137,6 +146,10 @@ String mimeType(String name) => switch (name.split('.').last.toLowerCase()) {
   'gif' => 'image/gif',
   'webp' => 'image/webp',
   'pdf' => 'application/pdf',
+  'wav' => 'audio/wav',
+  'mp3' => 'audio/mpeg',
+  'm4a' => 'audio/mp4',
+  'ogg' => 'audio/ogg',
   'txt' || 'md' || 'log' => 'text/plain',
   _ => 'application/octet-stream',
 };

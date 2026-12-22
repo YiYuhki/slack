@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../format.dart';
 import '../store.dart';
+import 'ai.dart';
 import 'common.dart';
 import 'message_body.dart';
 import 'message_tile.dart';
@@ -24,9 +25,30 @@ class FeedView extends StatelessWidget {
           title: Text(feed.title),
           subtitle: feed.search == null ? null : describeSearch(s, feed.search!),
           onBack: wide ? null : s.goHome,
+          actions: [
+            if (s.aiOn && (feed.search?.text ?? '').isNotEmpty)
+              TextButton.icon(
+                onPressed: () => s.openAnswer(feed.search!.text),
+                icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+                label: const Text('AI에게 묻기'),
+              ),
+          ],
         ),
+        // A long answer scrolls by itself and leaves room for its sources.
+        if (feed.kind == FeedKind.answer)
+          Flexible(
+            flex: items?.isEmpty ?? true ? 1 : 0,
+            child: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxHeight: MediaQuery.sizeOf(context).height * .45,
+              ),
+              child: SingleChildScrollView(child: AnswerCard(feed)),
+            ),
+          ),
         Expanded(
-          child: items == null
+          child: feed.kind == FeedKind.answer && (items?.isEmpty ?? true)
+              ? const SizedBox()
+              : items == null
               ? const Center(child: CircularProgressIndicator())
               : items.isEmpty
               ? Center(child: Text(_empty(feed.kind)))
@@ -86,5 +108,6 @@ class FeedView extends StatelessWidget {
     FeedKind.saved => '나중에 다시 볼 메시지를 저장해 두세요.',
     FeedKind.pins => '이 대화에 고정된 메시지가 없습니다.',
     FeedKind.search => '참여 중인 대화에서 일치하는 메시지를 찾지 못했습니다.',
+    FeedKind.answer => '',
   };
 }

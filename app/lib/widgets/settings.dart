@@ -52,6 +52,24 @@ void showPasswordEditor(BuildContext context) {
   );
 }
 
+void showDeleteAccount(BuildContext context) {
+  final s = context.read<Store>();
+  final byPassword = s.me!.hasPassword;
+  showDialog(
+    context: context,
+    builder: (_) => FormDialog(
+      title: '계정 삭제',
+      note:
+          '되돌릴 수 없습니다. 프로필과 로그인 정보, 저장한 메시지와 리마인더가 지워집니다. '
+          '이미 보낸 메시지는 "탈퇴한 사용자"의 이름으로 남고, 나 혼자 쓰던 워크스페이스는 통째로 삭제됩니다.',
+      action: '영구 삭제',
+      obscure: byPassword,
+      fields: [(byPassword ? '비밀번호' : '확인을 위해 이메일 주소(${s.me!.email})를 입력하세요', '')],
+      onSubmit: (v, _) => s.deleteAccount(v[0]),
+    ),
+  );
+}
+
 void showNotificationSettings(BuildContext context) =>
     showDialog(context: context, builder: (_) => const _NotificationSettings());
 

@@ -19,6 +19,12 @@ pub enum AppError {
     Conflict(String),
     #[error("시도가 너무 많습니다. 잠시 후 다시 시도해 주세요")]
     TooMany,
+    /// An allowance is used up.
+    #[error("{0}")]
+    Limit(String),
+    /// A service this server depends on did not deliver.
+    #[error("{0}")]
+    Unavailable(String),
     #[error("서버 오류가 발생했습니다")]
     Internal(#[source] anyhow::Error),
 }
@@ -65,7 +71,8 @@ impl IntoResponse for AppError {
             Self::Forbidden => StatusCode::FORBIDDEN,
             Self::NotFound => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
+            Self::TooMany | Self::Limit(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::Internal(e) => {
                 tracing::error!("internal error: {e:#}");
                 StatusCode::INTERNAL_SERVER_ERROR

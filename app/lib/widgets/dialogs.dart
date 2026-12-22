@@ -25,11 +25,13 @@ class FormDialog extends StatefulWidget {
     required this.action,
     required this.fields,
     required this.onSubmit,
+    this.note,
     this.toggle,
     this.obscure = false,
   });
 
   final String title, action;
+  final String? note;
 
   /// Label and initial text of each field.
   final List<(String, String)> fields;
@@ -74,6 +76,7 @@ class _FormDialogState extends State<FormDialog> {
         mainAxisSize: MainAxisSize.min,
         spacing: 12,
         children: [
+          if (widget.note case final note?) Text(note),
           for (final (i, f) in widget.fields.indexed)
             TextField(
               controller: _controllers[i],
@@ -456,11 +459,17 @@ class _QuickSwitcherState extends State<_QuickSwitcher> {
   }
 }
 
-Future<bool> confirm(BuildContext context, String title, String action) async =>
+Future<bool> confirm(
+  BuildContext context,
+  String title,
+  String action, {
+  String? note,
+}) async =>
     await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
         title: Text(title),
+        content: note == null ? null : SizedBox(width: 400, child: Text(note)),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(context, false),

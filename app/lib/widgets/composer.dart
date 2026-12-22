@@ -13,6 +13,8 @@ import '../store.dart';
 import 'common.dart';
 import 'emoji_picker.dart';
 import 'later.dart';
+import 'poll.dart';
+import 'voice.dart';
 
 class _Upload {
   _Upload(this.name, this.bytes);
@@ -52,7 +54,7 @@ class ComposerState extends State<Composer> {
   final _files = <_Upload>[];
   late final void Function() _stopListening;
   final _picked = <String, String>{};
-  bool _broadcast = false, _busy = false;
+  bool _broadcast = false, _busy = false, _recording = false;
 
   /// Enter pressed while an IME was composing: the newline that follows means "send".
   bool _enterInComposition = false;
@@ -236,6 +238,14 @@ class ComposerState extends State<Composer> {
     }
   }
 
+  void _record() {
+    if (_store.call.active) {
+      _store.notices.add('통화 중에는 녹음할 수 없습니다');
+      return;
+    }
+    setState(() => _recording = true);
+  }
+
   Future<void> _schedule() async {
     final body = encodeMentions(_text.text, _store.members.values, _picked);
     if (body.trim().isEmpty || _files.isNotEmpty) {
@@ -351,6 +361,13 @@ class ComposerState extends State<Composer> {
                     ],
                   ),
                 ),
+              if (_recording)
+                VoiceRecorder(
+                  onDone: (file) {
+                    setState(() => _recording = false);
+                    if (file != null) addFiles([file]);
+                  },
+                ),
               TextField(
                 controller: _text,
                 focusNode: _focus,
@@ -403,10 +420,32 @@ class ComposerState extends State<Composer> {
                     if (editing)
                       TextButton(onPressed: widget.onDone, child: const Text('취소')),
                     if (!editing)
-                      IconButton(
-                        tooltip: '예약 전송',
-                        onPressed: _schedule,
-                        icon: const Icon(Icons.schedule_send_outlined, size: 20),
+                      PopupMenuButton<VoidCallback>(
+                        tooltip: '더 보내기',
+                        icon: const Icon(Icons.add_circle_outline, size: 20),
+                        onSelected: (run) => run(),
+                        itemBuilder: (_) => [
+                          for (final (icon, label, run) in [
+                            (Icons.mic_none, '음성 메시지', _record),
+                            (
+                              Icons.poll_outlined,
+                              '투표 만들기',
+                              () => showPollEditor(
+                                context,
+                                widget.channelId,
+                                widget.parentId,
+                              ),
+                            ),
+                            (Icons.schedule_send_outlined, '예약 전송', _schedule),
+                          ])
+                            PopupMenuItem(
+                              value: run,
+                              child: Row(
+                                spacing: 12,
+                                children: [Icon(icon), Text(label)],
+                              ),
+                            ),
+                        ],
                       ),
                     IconButton.filled(
                       tooltip: editing ? '저장' : '보내기',

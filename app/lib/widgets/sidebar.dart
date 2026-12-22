@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../models.dart';
 import '../store.dart';
+import 'ai.dart';
 import 'common.dart';
 import 'dialogs.dart';
 import 'later.dart';
@@ -36,6 +37,13 @@ class Sidebar extends StatelessWidget {
             selected: false,
             onTap: () => showLater(context),
           ),
+          if (s.aiOn)
+            _Row(
+              icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+              label: 'AI에게 묻기',
+              selected: s.feed?.kind == FeedKind.answer,
+              onTap: () => showAsk(context),
+            ),
           if (starred.isNotEmpty) const _Heading('즐겨찾기'),
           for (final c in starred) _ChannelRow(c),
           _Heading(

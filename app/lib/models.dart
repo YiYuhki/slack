@@ -15,22 +15,28 @@ class Me {
       statusText = j['status_text'],
       quietStart = j['quiet_start'],
       quietEnd = j['quiet_end'],
-      snoozeUntil = _date(j['snooze_until']);
+      snoozeUntil = _date(j['snooze_until']),
+      hasPassword = j['has_password'];
 
   final String id, email, displayName, statusEmoji, statusText;
 
   /// Daily quiet hours, in local minutes since midnight.
   final int? quietStart, quietEnd;
   final DateTime? snoozeUntil;
+
+  /// False for accounts that only sign in with Google.
+  final bool hasPassword;
 }
 
 class Workspace {
   Workspace.fromJson(Json j)
     : id = j['id'],
       name = j['name'],
-      inviteCode = j['invite_code'];
+      inviteCode = j['invite_code'],
+      aiEnabled = j['ai_enabled'];
 
   final String id, name, inviteCode;
+  final bool aiEnabled;
 }
 
 class Member {
@@ -135,6 +141,7 @@ class Attachment {
 
   bool get isImage =>
       const {'image/png', 'image/jpeg', 'image/gif', 'image/webp'}.contains(type);
+  bool get isAudio => type.startsWith('audio/');
 
   String get sizeLabel => size < 1024 * 1024
       ? '${(size / 1024).ceil()} KB'
@@ -197,14 +204,97 @@ class ServerConfig {
     this.google = false,
     this.calls = false,
     this.push = false,
+    this.ai = false,
   });
   ServerConfig.fromJson(Json j)
     : email = j['email'],
       google = j['google'],
       calls = j['calls'],
-      push = j['push'];
+      push = j['push'],
+      ai = j['ai'];
 
-  final bool email, google, calls, push;
+  final bool email, google, calls, push, ai;
+}
+
+class PollOption {
+  PollOption.fromJson(Json j)
+    : text = j['text'],
+      userIds = List<String>.from(j['user_ids']);
+
+  final String text;
+  final List<String> userIds;
+}
+
+class Poll {
+  Poll.fromJson(Json j)
+    : options = listOf(j['options'], PollOption.fromJson),
+      multiple = j['multiple'],
+      closed = j['closed'];
+
+  final List<PollOption> options;
+  final bool multiple, closed;
+}
+
+class Doc {
+  Doc.fromJson(Json j)
+    : id = j['id'],
+      title = j['title'],
+      body = j['body'],
+      createdBy = j['created_by'],
+      updatedBy = j['updated_by'],
+      updatedAt = _date(j['updated_at'])!;
+
+  /// [body] is empty in lists.
+  final String id, title, body, createdBy, updatedBy;
+  final DateTime updatedAt;
+}
+
+class DocRevision {
+  DocRevision.fromJson(Json j)
+    : userId = j['user_id'],
+      body = j['body'],
+      updatedAt = _date(j['updated_at'])!;
+
+  final String userId, body;
+  final DateTime updatedAt;
+}
+
+class ChatSummary {
+  ChatSummary.fromJson(Json j)
+    : text = j['text'],
+      count = j['count'],
+      partial = j['partial'];
+
+  final String text;
+
+  /// Messages read; older ones were left out if [partial].
+  final int count;
+  final bool partial;
+}
+
+class TaskList {
+  TaskList.fromJson(Json j)
+    : tasks = listOf(j['tasks'], FoundTask.fromJson),
+      count = j['count'],
+      partial = j['partial'];
+
+  final List<FoundTask> tasks;
+  final int count;
+  final bool partial;
+}
+
+class FoundTask {
+  FoundTask.fromJson(Json j)
+    : title = j['title'],
+      assignee = j['assignee'],
+      due = _date(j['due']),
+      channelId = j['channel_id'],
+      messageId = j['message_id'],
+      parentId = j['parent_id'];
+
+  final String title, channelId, messageId;
+  final String? assignee, parentId;
+  final DateTime? due;
 }
 
 class Message {
@@ -224,7 +314,8 @@ class Message {
       createdAt = _date(j['created_at'])!,
       edited = j['edited_at'] != null,
       reactions = listOf(j['reactions'], Reaction.fromJson),
-      files = listOf(j['files'], Attachment.fromJson);
+      files = listOf(j['files'], Attachment.fromJson),
+      poll = j['poll'] == null ? null : Poll.fromJson(j['poll']);
 
   final String id, channelId, userId, body;
 
@@ -237,6 +328,9 @@ class Message {
   final DateTime createdAt;
   final List<Reaction> reactions;
   final List<Attachment> files;
+
+  /// [body] is its question.
+  final Poll? poll;
 
   bool get inChannel => parentId == null || broadcast;
 }

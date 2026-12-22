@@ -5,9 +5,11 @@ import '../format.dart';
 import '../models.dart';
 import '../store.dart';
 import 'admin.dart';
+import 'ai.dart';
 import 'common.dart';
 import 'composer.dart';
 import 'dialogs.dart';
+import 'docs.dart';
 import 'file_drop.dart';
 import 'message_tile.dart';
 
@@ -58,6 +60,11 @@ class _ConversationState extends State<Conversation> {
                 onPressed: () => showChannelMembers(context, c),
                 icon: const Icon(Icons.people_outline),
               ),
+              IconButton(
+                tooltip: '문서',
+                onPressed: () => showDocs(context, c),
+                icon: const Icon(Icons.article_outlined),
+              ),
               PopupMenuButton<VoidCallback>(
                 tooltip: '더보기',
                 onSelected: (run) => run(),
@@ -76,6 +83,16 @@ class _ConversationState extends State<Conversation> {
                       child: Text(label),
                     ),
                   const PopupMenuDivider(),
+                  if (s.aiOn) ...[
+                    PopupMenuItem(
+                      value: () => showSummary(context, AiRange(c.id)),
+                      child: const Text('✨ 최근 대화 요약'),
+                    ),
+                    PopupMenuItem(
+                      value: () => showTasks(context, AiRange(c.id)),
+                      child: const Text('✨ 할 일 찾기'),
+                    ),
+                  ],
                   PopupMenuItem(
                     value: () => s.openFeed(FeedKind.pins),
                     child: const Text('고정된 메시지'),
@@ -151,7 +168,18 @@ class _Messages extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (newDay) _Line(dayLabel(m.createdAt)),
-          if (m.id == firstUnread) const _Line('새 메시지', highlight: true),
+          if (m.id == firstUnread)
+            _Line(
+              '새 메시지',
+              highlight: true,
+              action: !s.aiOn
+                  ? null
+                  : TextButton(
+                      onPressed: () =>
+                          showSummary(context, AiRange(channel.id, after: unreadFrom)),
+                      child: const Text('✨ 요약'),
+                    ),
+            ),
           MessageTile(m, compact: compact),
         ],
       );
@@ -280,9 +308,10 @@ class _Start extends StatelessWidget {
 }
 
 class _Line extends StatelessWidget {
-  const _Line(this.label, {this.highlight = false});
+  const _Line(this.label, {this.highlight = false, this.action});
   final String label;
   final bool highlight;
+  final Widget? action;
 
   @override
   Widget build(BuildContext context) {
@@ -295,6 +324,7 @@ class _Line extends StatelessWidget {
         children: [
           Expanded(child: Divider(color: color)),
           Text(label, style: t.textTheme.labelMedium?.copyWith(color: color)),
+          ?action,
           if (!highlight) const Expanded(child: Divider()),
         ],
       ),

@@ -37,6 +37,8 @@ async fn once(st: &AppState, n: u32) -> AppResult<()> {
             "DELETE FROM auth_codes WHERE expires_at < now()",
             "DELETE FROM google_flows WHERE created_at < now() - interval '10 minutes'",
             "DELETE FROM revoked_tokens WHERE expires_at < now()",
+            "DELETE FROM export_tickets WHERE created_at < now() - interval '5 minutes'",
+            "DELETE FROM ai_usage WHERE day < current_date - 1",
         ] {
             sqlx::query(sql).execute(&st.db).await?;
         }

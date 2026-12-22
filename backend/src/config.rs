@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use anyhow::Context;
 use lettre::{message::Mailbox, AsyncSmtpTransport, Tokio1Executor};
 
-use crate::push::Push;
+use crate::{ai::Ai, push::Push};
 
 pub struct Google {
     pub client_id: String,
@@ -39,6 +39,7 @@ pub struct Config {
     pub mail: Option<Mail>,
     pub livekit: Option<LiveKit>,
     pub push: Option<Push>,
+    pub ai: Option<Ai>,
 }
 
 fn var(name: &str) -> Option<String> {
@@ -88,6 +89,16 @@ impl Config {
             Some(path) => Some(Push::from_file(&path, var("FCM_API_URL"))?),
             None => None,
         };
+        let ai = match var("ANTHROPIC_API_KEY") {
+            Some(_) => Some(Ai::from_env(
+                var("AI_MODEL").unwrap_or_else(|| "claude-opus-5-6".into()),
+                match var("AI_DAILY_LIMIT") {
+                    Some(n) => n.parse().context("AI_DAILY_LIMIT")?,
+                    None => 50,
+                },
+            )?),
+            None => None,
+        };
         Ok(Self {
             jwt_secret,
             upload_dir: var("UPLOAD_DIR")
@@ -106,6 +117,7 @@ impl Config {
             mail,
             livekit,
             push,
+            ai,
         })
     }
 }

@@ -12,7 +12,9 @@ use serde_json::json;
 use sqlx::{PgConnection, PgPool, QueryBuilder};
 use uuid::Uuid;
 
-use super::{channel_access, files, integrations, require_member, require_workspace};
+use super::{
+    channel_access, files, integrations, require_admin, require_member, require_workspace, required,
+};
 use crate::{
     auth::{throttle, AuthUser},
     error::{bad, AppError, AppResult},
@@ -37,6 +39,19 @@ pub struct Reaction {
     user_ids: Vec<Uuid>,
 }
 
+#[derive(Serialize)]
+struct PollOption {
+    text: String,
+    user_ids: Vec<Uuid>,
+}
+
+#[derive(Serialize)]
+pub struct Poll {
+    options: Vec<PollOption>,
+    multiple: bool,
+    closed: bool,
+}
+
 #[derive(Serialize, sqlx::FromRow)]
 pub struct Message {
     pub id: Uuid,
@@ -57,10 +72,13 @@ pub struct Message {
     #[sqlx(skip)]
     reactions: Vec<Reaction>,
     #[sqlx(skip)]
-    files: Vec<FileInfo>,
+    pub files: Vec<FileInfo>,
+    /// The body is its question.
+    #[sqlx(skip)]
+    poll: Option<Poll>,
 }
 
-/// Attaches reactions and files with one query each, whatever the page size.
+/// Attaches reactions, files and polls with one query each, whatever the page size.
 async fn hydrate(db: &PgPool, mut rows: Vec<Message>) -> AppResult<Vec<Message>> {
     let ids: Vec<Uuid> = rows.iter().map(|m| m.id).collect();
     let reactions: Vec<Reaction> = sqlx::query_as(
@@ -78,6 +96,23 @@ async fn hydrate(db: &PgPool, mut rows: Vec<Message>) -> AppResult<Vec<Message>>
     .bind(&ids)
     .fetch_all(db)
     .await?;
+    let polls: Vec<(Uuid, Vec<String>, bool, bool)> = sqlx::query_as(
+        "SELECT message_id, options, multiple, closed FROM polls WHERE message_id = ANY($1)",
+    )
+    .bind(&ids)
+    .fetch_all(db)
+    .await?;
+    let votes: Vec<(Uuid, i32, Vec<Uuid>)> = if polls.is_empty() {
+        vec![]
+    } else {
+        sqlx::query_as(
+            "SELECT message_id, choice, array_agg(user_id ORDER BY created_at)
+             FROM poll_votes WHERE message_id = ANY($1) GROUP BY message_id, choice",
+        )
+        .bind(&ids)
+        .fetch_all(db)
+        .await?
+    };
     let index: HashMap<Uuid, usize> = ids.into_iter().enumerate().map(|(i, id)| (id, i)).collect();
     for r in reactions {
         rows[index[&r.message_id]].reactions.push(r);
@@ -87,7 +122,53 @@ async fn hydrate(db: &PgPool, mut rows: Vec<Message>) -> AppResult<Vec<Message>>
             rows[index[&id]].files.push(f);
         }
     }
+    for (id, options, multiple, closed) in polls {
+        let options = options.into_iter().map(|text| PollOption {
+            text,
+            user_ids: vec![],
+        });
+        rows[index[&id]].poll = Some(Poll {
+            options: options.collect(),
+            multiple,
+            closed,
+        });
+    }
+    for (id, choice, user_ids) in votes {
+        let poll = rows[index[&id]].poll.as_mut();
+        if let Some(option) = poll.and_then(|p| p.options.get_mut(choice as usize)) {
+            option.user_ids = user_ids;
+        }
+    }
     Ok(rows)
+}
+
+/// In the order of `ids`.
+pub async fn by_ids(st: &AppState, ids: &[Uuid]) -> AppResult<Vec<Message>> {
+    let rows = sqlx::query_as(
+        "SELECT * FROM messages WHERE id = ANY($1) AND NOT deleted
+         ORDER BY array_position($1, id)",
+    )
+    .bind(ids)
+    .fetch_all(&st.db)
+    .await?;
+    hydrate(&st.db, rows).await
+}
+
+/// Everything in a channel, replies included, oldest first and a page at a time.
+pub async fn page_for_export(
+    st: &AppState,
+    channel: Uuid,
+    after: Option<Uuid>,
+) -> AppResult<Vec<Message>> {
+    let rows = sqlx::query_as(
+        "SELECT * FROM messages WHERE channel_id = $1 AND ($2::uuid IS NULL OR id > $2)
+         ORDER BY id LIMIT 1000",
+    )
+    .bind(channel)
+    .bind(after)
+    .fetch_all(&st.db)
+    .await?;
+    hydrate(&st.db, rows).await
 }
 
 async fn load(db: &PgPool, id: Uuid) -> AppResult<Message> {
@@ -226,11 +307,13 @@ struct Mentions {
     everyone: bool,
 }
 
+static USER_MENTION: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"<@([0-9a-fA-F-]{36})>").unwrap());
+
 /// Mentions are stored as `<@uuid>` and `<!channel>` so renames never break them.
 fn parse_mentions(body: &str) -> Mentions {
-    static USER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"<@([0-9a-fA-F-]{36})>").unwrap());
     Mentions {
-        users: USER
+        users: USER_MENTION
             .captures_iter(body)
             .filter_map(|c| c[1].parse().ok())
             .collect(),
@@ -272,6 +355,14 @@ pub struct Send {
     broadcast: bool,
     #[serde(default)]
     file_ids: Vec<Uuid>,
+    poll: Option<NewPoll>,
+}
+
+#[derive(Deserialize)]
+pub struct NewPoll {
+    options: Vec<String>,
+    #[serde(default)]
+    multiple: bool,
 }
 
 pub async fn send(
@@ -285,6 +376,7 @@ pub async fn send(
         parent_id: req.parent_id,
         broadcast: req.broadcast,
         file_ids: req.file_ids,
+        poll: req.poll,
         ..New::text(channel, user, req.body)
     };
     Ok(Json(create(&st, new).await?))
@@ -303,6 +395,7 @@ pub struct New {
     pub broadcast: bool,
     pub file_ids: Vec<Uuid>,
     pub bot_name: Option<String>,
+    pub poll: Option<NewPoll>,
 }
 
 impl New {
@@ -315,6 +408,7 @@ impl New {
             broadcast: false,
             file_ids: vec![],
             bot_name: None,
+            poll: None,
         }
     }
 }
@@ -325,6 +419,11 @@ pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
     let body = check_body(&new.body)?;
     if body.is_empty() && new.file_ids.is_empty() {
         return Err(bad("메시지를 입력해 주세요"));
+    }
+    if let Some(poll) = &new.poll {
+        if body.is_empty() || !(2..=10).contains(&poll.options.len()) {
+            return Err(bad("투표에는 질문과 2~10개의 항목이 필요합니다"));
+        }
     }
     let mut tx = st.db.begin().await?;
     if let Some(parent) = new.parent_id {
@@ -369,6 +468,19 @@ pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
         if attached as usize != new.file_ids.len() {
             return Err(bad("첨부할 수 없는 파일입니다"));
         }
+    }
+    if let Some(poll) = &new.poll {
+        let options: Vec<String> = poll
+            .options
+            .iter()
+            .map(|o| required(o, 100, "투표 항목"))
+            .collect::<AppResult<_>>()?;
+        sqlx::query("INSERT INTO polls (message_id, options, multiple) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(options)
+            .bind(poll.multiple)
+            .execute(&mut *tx)
+            .await?;
     }
     store_mentions(&mut tx, id, new.channel_id, body).await?;
     tx.commit().await?;
@@ -449,19 +561,35 @@ async fn recipients(st: &AppState, m: &Message) -> AppResult<Vec<Uuid>> {
     .await?)
 }
 
-/// Mentions written out as names, for notifications.
-async fn plain(st: &AppState, body: &str) -> AppResult<String> {
-    let ids = parse_mentions(body).users;
+/// Names of everyone mentioned in the texts, for `with_names`.
+pub async fn mentioned_names(
+    st: &AppState,
+    bodies: impl Iterator<Item = &str>,
+) -> AppResult<HashMap<Uuid, String>> {
+    let ids: Vec<Uuid> = bodies.flat_map(|b| parse_mentions(b).users).collect();
     let names: Vec<(Uuid, String)> =
         sqlx::query_as("SELECT id, display_name FROM users WHERE id = ANY($1)")
             .bind(&ids)
             .fetch_all(&st.db)
             .await?;
-    let mut text = body.replace("<!channel>", "@채널");
-    for (id, name) in names {
-        text = text.replace(&format!("<@{id}>"), &format!("@{name}"));
-    }
-    Ok(text.chars().take(300).collect())
+    Ok(names.into_iter().collect())
+}
+
+/// Mentions written out as names.
+pub fn with_names(body: &str, names: &HashMap<Uuid, String>) -> String {
+    let text = USER_MENTION.replace_all(body, |c: &regex::Captures| {
+        match c[1].parse().ok().and_then(|id: Uuid| names.get(&id)) {
+            Some(name) => format!("@{name}"),
+            None => c[0].to_owned(),
+        }
+    });
+    text.replace("<!channel>", "@채널")
+}
+
+/// For notifications.
+async fn plain(st: &AppState, body: &str) -> AppResult<String> {
+    let names = mentioned_names(st, std::iter::once(body)).await?;
+    Ok(with_names(body, &names).chars().take(300).collect())
 }
 
 /// Fetches link previews in the background and updates the message when any are found.
@@ -527,6 +655,15 @@ pub async fn edit(
     Ok(Json(msg))
 }
 
+/// Only its author and administrators may do some things to a message.
+async fn require_control(st: &AppState, msg: &Message, user: Uuid) -> AppResult<()> {
+    if msg.user_id == user {
+        return Ok(());
+    }
+    let access = require_member(&st.db, msg.channel_id, user).await?;
+    require_admin(&st.db, access.workspace_id, user).await
+}
+
 /// Authors delete their own messages; workspace admins can delete any.
 /// The row stays as a tombstone so that threads keep their root.
 pub async fn delete(
@@ -535,19 +672,7 @@ pub async fn delete(
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     let msg = actionable(&st, id, user).await?;
-    if msg.user_id != user {
-        let admin: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM channels c JOIN workspace_members m USING (workspace_id)
-             WHERE c.id = $1 AND m.user_id = $2 AND m.role IN ('owner', 'admin'))",
-        )
-        .bind(msg.channel_id)
-        .bind(user)
-        .fetch_one(&st.db)
-        .await?;
-        if !admin {
-            return Err(AppError::Forbidden);
-        }
-    }
+    require_control(&st, &msg, user).await?;
     let mut tx = st.db.begin().await?;
     let deleted = sqlx::query(
         "UPDATE messages SET deleted = true, body = '', previews = '[]', pinned = false WHERE id = $1 AND NOT deleted",
@@ -559,7 +684,7 @@ pub async fn delete(
     if deleted == 0 {
         return Err(AppError::NotFound);
     }
-    for table in ["mentions", "reactions", "saved_items", "files"] {
+    for table in ["mentions", "reactions", "saved_items", "files", "polls"] {
         sqlx::query(&format!("DELETE FROM {table} WHERE message_id = $1"))
             .bind(id)
             .execute(&mut *tx)
@@ -659,6 +784,73 @@ pub async fn react(
 }
 
 #[derive(Deserialize)]
+pub struct Vote {
+    choice: i32,
+}
+
+/// Casts a vote or takes it back. In a poll with one choice it replaces the previous one.
+pub async fn vote(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Vote>,
+) -> AppResult<Json<Message>> {
+    limit_writes(&st, user).await?;
+    actionable(&st, id, user).await?;
+    let mut tx = st.db.begin().await?;
+    // Locked, so that two clicks at once cannot leave two votes.
+    let (count, multiple, closed): (i32, bool, bool) = sqlx::query_as(
+        "SELECT cardinality(options), multiple, closed FROM polls WHERE message_id = $1 FOR UPDATE",
+    )
+    .bind(id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if closed {
+        return Err(bad("마감된 투표입니다"));
+    }
+    if !(0..count).contains(&req.choice) {
+        return Err(bad("없는 항목입니다"));
+    }
+    let removed: Vec<i32> = sqlx::query_scalar(
+        "DELETE FROM poll_votes WHERE message_id = $1 AND user_id = $2 AND (choice = $3 OR NOT $4)
+         RETURNING choice",
+    )
+    .bind(id)
+    .bind(user)
+    .bind(req.choice)
+    .bind(multiple)
+    .fetch_all(&mut *tx)
+    .await?;
+    if !removed.contains(&req.choice) {
+        sqlx::query("INSERT INTO poll_votes (message_id, user_id, choice) VALUES ($1, $2, $3)")
+            .bind(id)
+            .bind(user)
+            .bind(req.choice)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(Json(emit_updated(&st, id).await?))
+}
+
+/// Ends a poll, or opens it again.
+pub async fn close_poll(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(id): Path<Uuid>,
+    Json(req): Json<Flag>,
+) -> AppResult<Json<Message>> {
+    let msg = actionable(&st, id, user).await?;
+    require_control(&st, &msg, user).await?;
+    sqlx::query("UPDATE polls SET closed = $2 WHERE message_id = $1")
+        .bind(id)
+        .bind(req.value)
+        .execute(&st.db)
+        .await?;
+    Ok(Json(emit_updated(&st, id).await?))
+}
+
+#[derive(Deserialize)]
 pub struct Flag {
     value: bool,
 }
@@ -735,15 +927,27 @@ const COLLECT: &str = "SELECT m.* FROM messages m
 pub struct Search {
     #[serde(default)]
     q: String,
-    from: Option<Uuid>,
-    channel: Option<Uuid>,
-    after: Option<DateTime<Utc>>,
-    before: Option<DateTime<Utc>>,
+    pub from: Option<Uuid>,
+    pub channel: Option<Uuid>,
+    pub after: Option<DateTime<Utc>>,
+    pub before: Option<DateTime<Utc>>,
     #[serde(default)]
     has_file: bool,
 }
 
-/// Substring match: unlike word-based full-text search it works for Korean without a dictionary.
+impl Search {
+    pub fn text(q: &str) -> Self {
+        Self {
+            q: q.into(),
+            from: None,
+            channel: None,
+            after: None,
+            before: None,
+            has_file: false,
+        }
+    }
+}
+
 pub async fn search(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
@@ -751,11 +955,24 @@ pub async fn search(
     Query(req): Query<Search>,
 ) -> AppResult<Json<Vec<Message>>> {
     require_workspace(&st.db, ws, user).await?;
+    let found = matches(&st, ws, user, &req).await?;
+    let ids: Vec<Uuid> = found.into_iter().map(|(id, _)| id).collect();
+    Ok(Json(by_ids(&st, &ids).await?))
+}
+
+/// The latest matches in the caller's channels, newest first. Substring match: unlike word-based
+/// full-text search it works for Korean without a dictionary.
+pub async fn matches(
+    st: &AppState,
+    ws: Uuid,
+    user: Uuid,
+    req: &Search,
+) -> AppResult<Vec<(Uuid, DateTime<Utc>)>> {
     let q = req.q.trim();
     let pattern = (!q.is_empty()).then(|| format!("%{}%", escape_like(q)));
     let in_files = "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id";
     // One subquery per place to look: a single one with OR could not use the text indexes.
-    let mut sql = QueryBuilder::new("SELECT * FROM messages WHERE id IN (");
+    let mut sql = QueryBuilder::new("SELECT id, created_at FROM messages WHERE id IN (");
     let places = if pattern.is_some() { 2 } else { 1 };
     for place in 0..places {
         if place > 0 {
@@ -798,12 +1015,11 @@ pub async fn search(
     }
     sql.push(") ORDER BY created_at DESC LIMIT 100");
     // Not kept as a prepared statement: the best plan depends on how common the text is.
-    let rows = sql
+    Ok(sql
         .build_query_as()
         .persistent(false)
         .fetch_all(&st.db)
-        .await?;
-    Ok(Json(hydrate(&st.db, rows).await?))
+        .await?)
 }
 
 fn escape_like(q: &str) -> String {

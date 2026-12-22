@@ -10,9 +10,10 @@ use lettre::{AsyncTransport, Message as Email};
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::required;
+use super::{calls, files, required, workspaces};
 use crate::{
     auth::{self, throttle, AuthUser, Claims, ClientIp},
     error::{bad, AppError, AppResult},
@@ -31,10 +32,12 @@ pub struct Me {
     quiet_start: Option<i32>,
     quiet_end: Option<i32>,
     snooze_until: Option<DateTime<Utc>>,
+    /// False for accounts that only sign in with Google.
+    has_password: bool,
 }
 
 const ME: &str = "id, email, display_name, avatar_color, avatar_file, status_emoji, status_text,
-    quiet_start, quiet_end, snooze_until";
+    quiet_start, quiet_end, snooze_until, password_hash <> '' AS has_password";
 
 /// Which optional services this server has, so clients can hide the rest.
 pub async fn server_config(State(st): State<AppState>) -> Json<Value> {
@@ -43,6 +46,7 @@ pub async fn server_config(State(st): State<AppState>) -> Json<Value> {
         "google": st.cfg.google.is_some(),
         "calls": st.cfg.livekit.is_some(),
         "push": st.cfg.push.is_some(),
+        "ai": st.cfg.ai.is_some(),
     }))
 }
 
@@ -688,4 +692,139 @@ pub async fn remove_device(
         .execute(&st.db)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+// ---- leaving for good -------------------------------------------------------
+
+#[derive(Deserialize)]
+pub struct DeleteAccount {
+    /// The password, or the email address for an account without one.
+    confirmation: String,
+}
+
+/// Erases the person. What they wrote stays, as the team's record, under a neutral name.
+/// Workspaces nobody else is in are deleted.
+pub async fn delete_account(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Json(req): Json<DeleteAccount>,
+) -> AppResult<StatusCode> {
+    throttle(&st, &format!("password:{user}"), 10, 15).await?;
+    let (email, hash): (String, String) =
+        sqlx::query_as("SELECT email, password_hash FROM users WHERE id = $1")
+            .bind(user)
+            .fetch_one(&st.db)
+            .await?;
+    let confirmed = if hash.is_empty() {
+        req.confirmation.trim().eq_ignore_ascii_case(&email)
+    } else {
+        auth::verify_password(req.confirmation, hash).await?
+    };
+    if !confirmed {
+        return Err(bad("입력한 내용이 올바르지 않습니다"));
+    }
+    let mut tx = st.db.begin().await?;
+    // Locked like this, nobody can join or be made owner in between.
+    let mine: Vec<(Uuid, String, String)> = sqlx::query_as(
+        "SELECT w.id, w.name, m.role FROM workspaces w
+         JOIN workspace_members m ON m.workspace_id = w.id
+         WHERE m.user_id = $1 ORDER BY w.id FOR UPDATE",
+    )
+    .bind(user)
+    .fetch_all(&mut *tx)
+    .await?;
+    let (mut left, mut channels, mut orphans) = (vec![], vec![], vec![]);
+    for (ws, name, role) in mine {
+        let others: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = $1 AND user_id <> $2)",
+        )
+        .bind(ws)
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        if others && role == "owner" {
+            return Err(bad(&format!(
+                "먼저 \"{name}\"의 소유권을 다른 멤버에게 넘겨 주세요"
+            )));
+        }
+        if others {
+            sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
+                .bind(ws)
+                .bind(user)
+                .execute(&mut *tx)
+                .await?;
+            channels.extend(workspaces::clear_membership(&mut tx, ws, user).await?);
+            left.push(ws);
+        } else {
+            orphans.extend(delete_workspace(&mut tx, ws).await?);
+        }
+    }
+    let avatar: Option<Uuid> = sqlx::query_scalar("SELECT avatar_file FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+    // The address is no longer one, so that it can be registered again and gets no mail.
+    sqlx::query(
+        "UPDATE users SET email = 'deleted ' || id, password_hash = '', email_verified = false,
+             display_name = '탈퇴한 사용자', avatar_color = 0, avatar_file = NULL,
+             status_emoji = '', status_text = '', quiet_start = NULL, quiet_end = NULL,
+             snooze_until = NULL, token_version = token_version + 1
+         WHERE id = $1",
+    )
+    .bind(user)
+    .execute(&mut *tx)
+    .await?;
+    if let Some(file) = avatar {
+        sqlx::query("DELETE FROM files WHERE id = $1")
+            .bind(file)
+            .execute(&mut *tx)
+            .await?;
+        orphans.push(file);
+    }
+    for sql in [
+        "DELETE FROM device_tokens WHERE user_id = $1",
+        "DELETE FROM google_flows WHERE user_id = $1",
+        "DELETE FROM scheduled_messages WHERE user_id = $1",
+        "DELETE FROM reminders WHERE user_id = $1",
+        "DELETE FROM saved_items WHERE user_id = $1",
+        "DELETE FROM ai_usage WHERE user_id = $1",
+        "DELETE FROM webhooks WHERE created_by = $1",
+    ] {
+        sqlx::query(sql).bind(user).execute(&mut *tx).await?;
+    }
+    sqlx::query("DELETE FROM auth_codes WHERE email = lower($1)")
+        .bind(&email)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+
+    for file in orphans {
+        files::remove_from_disk(&st, file).await;
+    }
+    calls::kick(&st, user, channels);
+    st.revoke_sockets(user).await?;
+    for ws in left {
+        st.emit_workspace(ws, json!({ "type": "members_changed" }))
+            .await?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Returns the files to remove from disk once the transaction is through.
+async fn delete_workspace(conn: &mut PgConnection, ws: Uuid) -> AppResult<Vec<Uuid>> {
+    let files: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM files WHERE id IN (
+             SELECT f.id FROM files f JOIN messages m ON m.id = f.message_id
+             JOIN channels c ON c.id = m.channel_id WHERE c.workspace_id = $1
+             UNION ALL SELECT file_id FROM custom_emoji WHERE workspace_id = $1)
+         RETURNING id",
+    )
+    .bind(ws)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query("DELETE FROM workspaces WHERE id = $1")
+        .bind(ws)
+        .execute(conn)
+        .await?;
+    Ok(files)
 }

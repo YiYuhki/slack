@@ -126,11 +126,11 @@ class PaneHeader extends StatelessWidget {
 }
 
 /// Opens an address from a message, which may be malformed or have nothing to open it.
-Future<void> openLink(String address) async {
+Future<void> openLink(String address, {String? window}) async {
   final uri = Uri.tryParse(address);
   if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return;
   try {
-    await launchUrl(uri, mode: LaunchMode.externalApplication);
+    await launchUrl(uri, mode: LaunchMode.externalApplication, webOnlyWindowName: window);
   } catch (e) {
     debugPrint('open $uri: $e');
   }

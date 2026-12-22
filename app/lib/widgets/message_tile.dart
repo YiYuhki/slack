@@ -6,12 +6,15 @@ import 'package:provider/provider.dart';
 import '../format.dart';
 import '../models.dart';
 import '../store.dart';
+import 'ai.dart';
 import 'common.dart';
 import 'composer.dart';
 import 'dialogs.dart';
 import 'emoji_picker.dart';
 import 'later.dart';
 import 'message_body.dart';
+import 'poll.dart';
+import 'voice.dart';
 
 class MessageTile extends StatefulWidget {
   const MessageTile(
@@ -62,6 +65,12 @@ class _MessageTileState extends State<MessageTile> {
         m.pinned ? '고정 해제' : '채널에 고정',
         () => run(() => s.togglePin(m)),
       ),
+      if (s.aiOn && m.body.isNotEmpty)
+        (
+          Icons.translate,
+          s.translationOf(m) == null ? '번역' : '번역 숨기기',
+          () => run(() => s.toggleTranslation(m)),
+        ),
       (Icons.copy, '텍스트 복사', () => Clipboard.setData(ClipboardData(text: s.plain(m)))),
       if (s.isMine(m)) (Icons.edit_outlined, '편집', () => setState(() => _editing = true)),
       if (s.isMe(m.userId) || s.isAdmin)
@@ -158,6 +167,8 @@ class _MessageTileState extends State<MessageTile> {
           )
         else if (m.body.isNotEmpty)
           MessageBody(m.body, edited: m.edited),
+        if (s.translationOf(m) case final text?) TranslationView(text),
+        if (m.poll != null) PollView(m),
         for (final f in m.files) _AttachmentView(f, key: ValueKey(f.id)),
         for (final p in m.previews) _PreviewCard(p),
         if (m.reactions.isNotEmpty)
@@ -205,7 +216,8 @@ class _MessageTileState extends State<MessageTile> {
                   ? scheme.tertiary.withValues(alpha: .13)
                   : _hover
                   ? scheme.surfaceContainerLow.withValues(alpha: .6)
-                  : null,
+                  // Without any colour the container would drop a layer and rebuild all below.
+                  : Colors.transparent,
               padding: EdgeInsets.fromLTRB(14, widget.compact ? 2 : 8, 16, 2),
               child: Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -387,6 +399,7 @@ class _AttachmentView extends StatelessWidget {
         ),
       ),
     );
+    if (file.isAudio) return VoiceView(file, onSave: () => _save(s));
     if (!file.isImage) return card;
     return FutureBuilder<Uint8List>(
       future: s.file(file.id),

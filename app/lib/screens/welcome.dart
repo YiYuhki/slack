@@ -5,6 +5,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../api.dart';
 import '../store.dart';
+import '../widgets/settings.dart';
 
 class _Card extends StatelessWidget {
   const _Card({required this.title, required this.subtitle, required this.children});
@@ -221,6 +222,7 @@ class WorkspaceSetupScreen extends StatelessWidget {
     children: [
       const WorkspaceForms(),
       TextButton(onPressed: context.read<Store>().logout, child: const Text('로그아웃')),
+      TextButton(onPressed: () => showDeleteAccount(context), child: const Text('계정 삭제')),
     ],
   );
 }

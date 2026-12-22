@@ -19,6 +19,7 @@ export JWT_SECRET=test-only-secret-test-only-secret-1234 UPLOAD_DIR="$tmp/upload
   SMTP_URL=smtp://127.0.0.1:19025 MAIL_FROM='Maru <maru@example.com>' \
   GOOGLE_CLIENT_ID=google-client GOOGLE_CLIENT_SECRET=x GOOGLE_TOKEN_URL=http://127.0.0.1:19099/google \
   FCM_SERVICE_ACCOUNT="$tmp/fcm.json" FCM_API_URL=http://127.0.0.1:19099 \
+  ANTHROPIC_API_KEY=test-key ANTHROPIC_BASE_URL=http://127.0.0.1:19099 AI_DAILY_LIMIT=12 \
   LIVEKIT_URL=ws://127.0.0.1:19099 LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=secret-secret-secret-secret-secret-1
 for port in 18080 18081; do
   BIND_ADDR=127.0.0.1:$port NO_PROXY='*' ./target/debug/slack-backend > "$tmp/$port.log" 2>&1 &

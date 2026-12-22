@@ -5,6 +5,7 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{calls, require_admin, require_workspace, required, role_of, users::random_token};
@@ -19,6 +20,7 @@ pub struct Workspace {
     id: Uuid,
     name: String,
     invite_code: String,
+    ai_enabled: bool,
 }
 
 pub async fn list(
@@ -26,7 +28,7 @@ pub async fn list(
     AuthUser(user): AuthUser,
 ) -> AppResult<Json<Vec<Workspace>>> {
     let rows = sqlx::query_as(
-        "SELECT w.id, w.name, w.invite_code FROM workspaces w
+        "SELECT w.id, w.name, w.invite_code, w.ai_enabled FROM workspaces w
          JOIN workspace_members m ON m.workspace_id = w.id
          WHERE m.user_id = $1 ORDER BY m.joined_at",
     )
@@ -51,7 +53,7 @@ pub async fn create(
     let mut tx = st.db.begin().await?;
     let ws: Workspace = sqlx::query_as(
         "INSERT INTO workspaces (name, invite_code) VALUES ($1, $2)
-         RETURNING id, name, invite_code",
+         RETURNING id, name, invite_code, ai_enabled",
     )
     .bind(name)
     .bind(code)
@@ -92,12 +94,13 @@ pub async fn join(
 ) -> AppResult<Json<Workspace>> {
     throttle(&st, &format!("join:{user}"), 20, 15).await?;
     let mut tx = st.db.begin().await?;
-    let ws: Workspace =
-        sqlx::query_as("SELECT id, name, invite_code FROM workspaces WHERE invite_code = $1")
-            .bind(req.invite_code.trim())
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| AppError::BadRequest("초대 코드가 올바르지 않습니다".into()))?;
+    let ws: Workspace = sqlx::query_as(
+        "SELECT id, name, invite_code, ai_enabled FROM workspaces WHERE invite_code = $1",
+    )
+    .bind(req.invite_code.trim())
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| AppError::BadRequest("초대 코드가 올바르지 않습니다".into()))?;
     let added = sqlx::query(
         "INSERT INTO workspace_members (workspace_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )
@@ -151,7 +154,11 @@ pub async fn members(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Vec<Member>>> {
     require_workspace(&st.db, id, user).await?;
-    let rows = sqlx::query_as(
+    Ok(Json(load_members(&st, id).await?))
+}
+
+pub async fn load_members(st: &AppState, id: Uuid) -> AppResult<Vec<Member>> {
+    Ok(sqlx::query_as(
         "SELECT * FROM (
          SELECT u.id, u.display_name, u.email, u.avatar_color, u.avatar_file, u.status_emoji,
                 u.status_text, m.role,
@@ -166,8 +173,7 @@ pub async fn members(
     )
     .bind(id)
     .fetch_all(&st.db)
-    .await?;
-    Ok(Json(rows))
+    .await?)
 }
 
 pub async fn rename(
@@ -300,29 +306,7 @@ pub async fn remove_member(
             "그 사이 역할이 바뀌었습니다. 다시 시도해 주세요".into(),
         ));
     }
-    sqlx::query(
-        "INSERT INTO former_members (workspace_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(id)
-    .bind(target)
-    .execute(&mut *tx)
-    .await?;
-    let channels: Vec<Uuid> = sqlx::query_scalar(
-        "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
-         WHERE c.workspace_id = $1 AND cm.user_id = $2",
-    )
-    .bind(id)
-    .bind(target)
-    .fetch_all(&mut *tx)
-    .await?;
-    sqlx::query(
-        "DELETE FROM channel_members cm USING channels c
-         WHERE c.id = cm.channel_id AND c.workspace_id = $1 AND c.kind <> 'dm' AND cm.user_id = $2",
-    )
-    .bind(id)
-    .bind(target)
-    .execute(&mut *tx)
-    .await?;
+    let channels = clear_membership(&mut tx, id, target).await?;
     tx.commit().await?;
     calls::kick(&st, target, channels);
     if target != user {
@@ -333,4 +317,37 @@ pub async fn remove_member(
     st.emit_workspace(id, json!({ "type": "members_changed" }))
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Takes someone who is no longer a member out of the channels but keeps their name on what they
+/// wrote. Returns the channels they were in.
+pub async fn clear_membership(
+    conn: &mut PgConnection,
+    ws: Uuid,
+    user: Uuid,
+) -> AppResult<Vec<Uuid>> {
+    sqlx::query(
+        "INSERT INTO former_members (workspace_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(ws)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    let channels: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
+         WHERE c.workspace_id = $1 AND cm.user_id = $2",
+    )
+    .bind(ws)
+    .bind(user)
+    .fetch_all(&mut *conn)
+    .await?;
+    sqlx::query(
+        "DELETE FROM channel_members cm USING channels c
+         WHERE c.id = cm.channel_id AND c.workspace_id = $1 AND c.kind <> 'dm' AND cm.user_id = $2",
+    )
+    .bind(ws)
+    .bind(user)
+    .execute(&mut *conn)
+    .await?;
+    Ok(channels)
 }

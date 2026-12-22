@@ -58,8 +58,11 @@ Future<void> remindAbout(BuildContext context, Message m) async {
   if (at == null) return;
   final text = s.plain(m);
   final ok = await s.attempt(
-    () =>
-        s.remind(text.isEmpty ? '파일' : text.characters.take(200).string, at, message: m),
+    () => s.remind(
+      text.isEmpty ? '파일' : text.characters.take(200).string,
+      at,
+      messageId: m.id,
+    ),
   );
   if (ok) s.notices.add('${momentLabel(at)}에 알려 드릴게요');
 }

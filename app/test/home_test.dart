@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:flutter/gestures.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +10,8 @@ import 'package:maru/api.dart';
 import 'package:maru/main.dart';
 import 'package:maru/models.dart';
 import 'package:maru/store.dart';
+import 'package:maru/widgets/voice.dart';
+import 'package:material_ui/material_ui.dart' show Icons;
 import 'package:shared_preferences/shared_preferences.dart';
 
 const _date = '2026-01-02T03:04:05Z';
@@ -29,7 +32,11 @@ Json _message(int i) => {
   'created_at': DateTime.utc(2026, 1, 2, 3, i).toIso8601String(),
   'edited_at': null,
   'reactions': [],
-  'files': [],
+  'files': [
+    if (i == 49)
+      {'id': 'f1', 'filename': 'a.wav', 'content_type': 'audio/wav', 'size': 5},
+  ],
+  'poll': null,
 };
 
 Json _user(String id, String name, String role) => {
@@ -52,10 +59,17 @@ Future<http.Response> _server(http.Request req) async {
       'quiet_start': null,
       'quiet_end': null,
       'snooze_until': null,
+      'has_password': true,
     },
-    '/config' => {'email': false, 'google': false, 'calls': true, 'push': false},
+    '/config' => {
+      'email': false,
+      'google': false,
+      'calls': true,
+      'push': false,
+      'ai': true,
+    },
     '/workspaces' => [
-      {'id': 'w1', 'name': '팀', 'invite_code': 'x'},
+      {'id': 'w1', 'name': '팀', 'invite_code': 'x', 'ai_enabled': true},
     ],
     '/workspaces/w1/members' => [
       _user('u3', '떠난이', 'former'),
@@ -100,6 +114,14 @@ void main() {
     expect(find.text('떠난이'), findsWidgets);
     // An animation nobody sees would keep the processor busy for as long as the app is open.
     expect(SchedulerBinding.instance.transientCallbackCount, 0);
+    // Hovering must not recreate the message: a recording would stop playing.
+    final voice = tester.state(find.byType(VoiceView));
+    final mouse = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await mouse.addPointer(location: Offset.zero);
+    await mouse.moveTo(tester.getCenter(find.byType(VoiceView)));
+    await tester.pump();
+    expect(find.byIcon(Icons.translate), findsOneWidget);
+    expect(tester.state(find.byType(VoiceView)), same(voice));
     await tester.pumpWidget(const SizedBox());
     await store.logout();
   });

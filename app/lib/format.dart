@@ -94,6 +94,27 @@ String encodeMentions(String text, Iterable<Member> members, Map<String, String>
   });
 }
 
+/// Where a caret at [offset] belongs after someone else changed [before] into [after].
+int moveCaret(String before, String after, int offset) {
+  final shorter = before.length < after.length ? before.length : after.length;
+  var same = 0;
+  while (same < shorter && before.codeUnitAt(same) == after.codeUnitAt(same)) {
+    same++;
+  }
+  if (offset <= same) return offset;
+  var tail = 0;
+  while (tail < shorter - same &&
+      before.codeUnitAt(before.length - 1 - tail) ==
+          after.codeUnitAt(after.length - 1 - tail)) {
+    tail++;
+  }
+  return offset >= before.length - tail ? offset + after.length - before.length : same;
+}
+
+/// 1:05
+String clockLabel(Duration d) =>
+    '${d.inMinutes}:${'${d.inSeconds % 60}'.padLeft(2, '0')}';
+
 String timeLabel(DateTime t) => DateFormat('HH:mm').format(t);
 
 bool sameDay(DateTime a, DateTime b) =>

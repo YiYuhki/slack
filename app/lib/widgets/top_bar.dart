@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../store.dart';
 import 'admin.dart';
+import 'ai.dart';
 import 'common.dart';
 import 'dialogs.dart';
 import 'search.dart';
@@ -67,6 +68,16 @@ class _TopBarState extends State<TopBar> {
                   child: const Text('초대 코드 새로 만들기'),
                 ),
               ],
+              if (s.isAdmin && s.config.ai)
+                PopupMenuItem(
+                  value: () => toggleAi(context),
+                  child: Text(s.workspace!.aiEnabled ? 'AI 기능 끄기' : 'AI 기능 켜기'),
+                ),
+              if (s.isOwner)
+                PopupMenuItem(
+                  value: () => exportWorkspace(context),
+                  child: const Text('데이터 내보내기'),
+                ),
               PopupMenuItem(
                 value: () => confirmLeaveWorkspace(context),
                 child: const Text('워크스페이스 나가기'),
@@ -156,6 +167,10 @@ class _TopBarState extends State<TopBar> {
               PopupMenuItem(
                 value: () => showPasswordEditor(context),
                 child: const Text('비밀번호 변경'),
+              ),
+              PopupMenuItem(
+                value: () => showDeleteAccount(context),
+                child: const Text('계정 삭제'),
               ),
               PopupMenuItem(value: s.logout, child: const Text('로그아웃')),
             ],

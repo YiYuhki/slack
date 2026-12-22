@@ -10,7 +10,7 @@ import 'format.dart';
 import 'models.dart';
 import 'notifier.dart';
 
-enum FeedKind { threads, mentions, saved, pins, search }
+enum FeedKind { threads, mentions, saved, pins, search, answer }
 
 /// A cross-channel list of messages shown in the main pane instead of a conversation.
 class Feed {
@@ -18,6 +18,9 @@ class Feed {
   final FeedKind kind;
   final String title, path;
   final SearchQuery? search;
+
+  /// What the AI said; [items] are the messages it is based on.
+  String? answer;
   List<Message>? items;
 }
 
@@ -99,6 +102,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
 
   final Map<String, History> _histories = {};
   final Map<String, String> drafts = {};
+
+  /// Message id -> the text translated and its translation.
+  final Map<String, ({String of, String text})> _translations = {};
   late final _files = FileCache(api.download);
 
   /// "channel|thread" -> user -> expiry timer.
@@ -108,6 +114,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
 
   /// Errors and notifications for the UI to surface as toasts.
   final notices = StreamController<String>.broadcast();
+
+  /// Ids of documents that changed.
+  final docChanges = StreamController<String>.broadcast();
 
   // ---- session -------------------------------------------------------------
 
@@ -200,6 +209,19 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     notifier.registerForPush(this);
   }
 
+  /// [confirmation] is the password, or the email address of an account without one.
+  Future<void> deleteAccount(String confirmation) async {
+    _live?.close();
+    try {
+      await api.post('/me/delete', {'confirmation': confirmation});
+    } catch (_) {
+      _connect();
+      rethrow;
+    }
+    await logout();
+    notices.add('계정을 삭제했습니다');
+  }
+
   Future<void> logout() async {
     _flushRead();
     await call.leave();
@@ -258,6 +280,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     thread = null;
     threadId = null;
     _histories.clear();
+    _translations.clear();
   }
 
   // ---- workspaces ----------------------------------------------------------
@@ -304,6 +327,15 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> setRole(String userId, String role) =>
       api.patch('$_ws/members/$userId', {'role': role});
   Future<void> removeMember(String userId) => api.delete('$_ws/members/$userId');
+
+  Future<void> setAi(bool on) async {
+    await api.put('$_ws/ai', {'value': on});
+    await reloadWorkspaces();
+  }
+
+  /// An address that downloads everything, once.
+  Future<Uri> export() async =>
+      Uri.parse('$apiBase${(await api.post('$_ws/export'))['path']}');
 
   Future<void> reloadMembers() async {
     final w = workspace;
@@ -377,6 +409,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Iterable<Member> get people => members.values.where((m) => !m.isFormer);
   Member? get myMembership => members[me?.id];
   bool get isAdmin => myMembership?.isAdmin ?? false;
+  bool get aiOn => config.ai && (workspace?.aiEnabled ?? false);
   bool get isOwner => myMembership?.role == 'owner';
 
   String nameOf(String userId) => members[userId]?.name ?? '알 수 없음';
@@ -471,16 +504,31 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         '$_ws/search?${search!.params}',
         search: search,
       ),
+      FeedKind.answer => throw ArgumentError(kind), // see openAnswer
     };
+    await _show(f, () async {
+      f.items = listOf(await api.get(f.path), Message.fromJson);
+    });
+  }
+
+  Future<void> openAnswer(String question) async {
+    final f = Feed(FeedKind.answer, question, '$_ws/ask');
+    await _show(f, () async {
+      final res = await api.ai(f.path, {'question': question, ..._locale});
+      f
+        ..answer = res['answer']
+        ..items = listOf(res['sources'], Message.fromJson);
+    });
+  }
+
+  Future<void> _show(Feed f, Future<void> Function() load) async {
     _flushRead();
     closeThread();
     channelId = null;
     call.expanded = false;
     feed = f;
     notifyListeners();
-    await attempt(() async {
-      f.items = listOf(await api.get(f.path), Message.fromJson);
-    });
+    await attempt(load);
     f.items ??= [];
     notifyListeners();
   }
@@ -589,12 +637,14 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     String? parentId,
     bool broadcast = false,
     List<Attachment> files = const [],
+    Json? poll,
   }) async {
     final res = await api.post('/channels/$channel/messages', {
       'body': body,
       'parent_id': parentId,
       'broadcast': broadcast,
       'file_ids': [for (final f in files) f.id],
+      'poll': poll,
     });
     _apply(Message.fromJson(res), created: true);
     notifyListeners();
@@ -607,6 +657,10 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       _change(api.post('/messages/${m.id}/reactions', {'emoji': emoji}));
   Future<void> togglePin(Message m) =>
       _change(api.put('/messages/${m.id}/pin', {'value': !m.pinned}));
+  Future<void> vote(Message m, int choice) =>
+      _change(api.post('/messages/${m.id}/vote', {'choice': choice}));
+  Future<void> closePoll(Message m, bool closed) =>
+      _change(api.put('/messages/${m.id}/poll', {'value': closed}));
   Future<void> deleteMessage(Message m) => api.delete('/messages/${m.id}');
 
   Future<void> _change(Future<dynamic> request) async {
@@ -640,6 +694,68 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     replace(feed?.items);
   }
 
+  // ---- AI ------------------------------------------------------------------
+
+  Json get _locale => {
+    'utc_offset': DateTime.now().timeZoneOffset.inMinutes,
+    'language': WidgetsBinding.instance.platformDispatcher.locale.languageCode,
+  };
+
+  Json _range(DateTime? after, String? thread) => {
+    'after': after?.toUtc().toIso8601String(),
+    'thread': thread,
+    ..._locale,
+  };
+
+  Future<ChatSummary> summarize(
+    String channel, {
+    DateTime? after,
+    String? thread,
+  }) async => ChatSummary.fromJson(
+    await api.ai('/channels/$channel/summary', _range(after, thread)),
+  );
+
+  Future<TaskList> findTasks(String channel, {DateTime? after, String? thread}) async =>
+      TaskList.fromJson(await api.ai('/channels/$channel/tasks', _range(after, thread)));
+
+  /// Null when there is none, or the message has been edited since.
+  String? translationOf(Message m) => switch (_translations[m.id]) {
+    (:final of, :final text) when of == m.body => text,
+    _ => null,
+  };
+
+  Future<void> toggleTranslation(Message m) async {
+    if (translationOf(m) != null) {
+      _translations.remove(m.id);
+    } else {
+      notices.add('번역하는 중입니다…');
+      final res = await api.ai('/messages/${m.id}/translate', _locale);
+      _translations[m.id] = (of: m.body, text: res['text']);
+    }
+    notifyListeners();
+  }
+
+  // ---- documents -----------------------------------------------------------
+
+  Future<List<Doc>> docs(String channel) async =>
+      listOf(await api.get('/channels/$channel/docs'), Doc.fromJson);
+  Future<Doc> doc(String id) async => Doc.fromJson(await api.get('/docs/$id'));
+  Future<Doc> createDoc(String channel, String title) async =>
+      Doc.fromJson(await api.post('/channels/$channel/docs', {'title': title}));
+
+  /// [base] is the text that was changed into [body].
+  Future<Doc> saveDoc(
+    String id, {
+    String? title,
+    required String base,
+    required String body,
+  }) async => Doc.fromJson(
+    await api.put('/docs/$id', {'title': title, 'base': base, 'body': body}),
+  );
+  Future<void> deleteDoc(String id) => api.delete('/docs/$id');
+  Future<List<DocRevision>> docHistory(String id) async =>
+      listOf(await api.get('/docs/$id/revisions'), DocRevision.fromJson);
+
   // ---- later ---------------------------------------------------------------
 
   Future<void> schedule(String channel, String body, DateTime at, {String? parentId}) =>
@@ -653,9 +769,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       listOf(await api.get('$_ws/scheduled'), Scheduled.fromJson);
   Future<void> cancelScheduled(String id) => api.delete('/scheduled/$id');
 
-  Future<void> remind(String body, DateTime at, {Message? message}) => api.post(
+  Future<void> remind(String body, DateTime at, {String? messageId}) => api.post(
     '$_ws/reminders',
-    {'message_id': message?.id, 'body': body, 'remind_at': at.toUtc().toIso8601String()},
+    {'message_id': messageId, 'body': body, 'remind_at': at.toUtc().toIso8601String()},
   );
 
   Future<List<Reminder>> reminders() async =>
@@ -845,6 +961,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         if (members[id] case final m?) members[id] = m.withProfile(e['user']);
       case 'members_changed':
         attempt(reloadMembers);
+      case 'doc_changed':
+        docChanges.add(e['doc_id']);
+        return;
       case 'emoji_changed':
         attempt(reloadEmoji);
       case 'workspaces_changed':

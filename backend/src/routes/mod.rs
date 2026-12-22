@@ -1,5 +1,8 @@
+mod ai;
 pub mod calls;
 mod channels;
+mod docs;
+mod export;
 pub mod files;
 mod integrations;
 pub mod later;
@@ -35,6 +38,7 @@ pub fn router() -> Router<AppState> {
         .route("/me/password", put(users::change_password))
         .route("/me/avatar", put(users::set_avatar))
         .route("/me/quiet", put(users::set_quiet))
+        .route("/me/delete", post(users::delete_account))
         .route("/me/devices", post(users::add_device))
         .route("/me/devices/{token}", delete(users::remove_device))
         .route("/me", get(users::me).patch(users::update_me))
@@ -45,6 +49,21 @@ pub fn router() -> Router<AppState> {
         .route("/workspaces/join", post(workspaces::join))
         .route("/workspaces/{id}", axum::routing::patch(workspaces::rename))
         .route("/workspaces/{id}/invite", post(workspaces::rotate_invite))
+        .route("/workspaces/{id}/ai", put(ai::set_enabled))
+        .route("/workspaces/{id}/ask", post(ai::ask))
+        .route("/channels/{id}/summary", post(ai::summary))
+        .route("/channels/{id}/tasks", post(ai::tasks))
+        .route("/messages/{id}/translate", post(ai::translate))
+        .route("/workspaces/{id}/export", post(export::start))
+        .route("/exports/{token}", get(export::download))
+        .route("/channels/{id}/docs", get(docs::list).post(docs::create))
+        .route(
+            "/docs/{id}",
+            get(docs::get).put(docs::save).delete(docs::delete),
+        )
+        .route("/docs/{id}/revisions", get(docs::revisions))
+        .route("/messages/{id}/vote", post(messages::vote))
+        .route("/messages/{id}/poll", put(messages::close_poll))
         .route("/workspaces/{id}/members", get(workspaces::members))
         .route(
             "/workspaces/{id}/members/{user}",
