@@ -175,12 +175,13 @@ class Reminder {
     : id = j['id'],
       channelId = j['channel_id'],
       messageId = j['message_id'],
+      parentId = j['parent_id'],
       body = j['body'],
       remindAt = _date(j['remind_at'])!,
       delivered = j['delivered'];
 
   final String id, body;
-  final String? channelId, messageId;
+  final String? channelId, messageId, parentId;
   final DateTime remindAt;
   final bool delivered;
 }

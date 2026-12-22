@@ -1,10 +1,10 @@
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../api.dart';
 import '../store.dart';
+import '../widgets/common.dart';
 import '../widgets/settings.dart';
 
 class _Card extends StatelessWidget {
@@ -111,7 +111,7 @@ class _SignInScreenState extends State<SignInScreen> {
   Future<void> _google() => _run((s) async {
     final flow = await s.startGoogle();
     _googleFlow = flow.flowId;
-    await launchUrl(flow.url, mode: LaunchMode.externalApplication);
+    await openLink('${flow.url}');
     if (mounted) _go(_Step.google);
   });
 
@@ -212,6 +212,24 @@ class _SignInScreenState extends State<SignInScreen> {
   }
 }
 
+/// Signed in, but nothing could be loaded when the app started.
+class OfflineScreen extends StatelessWidget {
+  const OfflineScreen({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    final s = context.read<Store>();
+    return _Card(
+      title: '마루',
+      subtitle: '서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요.',
+      children: [
+        FilledButton(onPressed: s.resume, child: const Text('다시 시도')),
+        TextButton(onPressed: s.logout, child: const Text('로그아웃')),
+      ],
+    );
+  }
+}
+
 class WorkspaceSetupScreen extends StatelessWidget {
   const WorkspaceSetupScreen({super.key});
 
@@ -238,6 +256,7 @@ class WorkspaceForms extends StatefulWidget {
 class _WorkspaceFormsState extends State<WorkspaceForms> {
   final _name = TextEditingController();
   final _code = TextEditingController();
+  bool _busy = false;
 
   @override
   void dispose() {
@@ -247,8 +266,12 @@ class _WorkspaceFormsState extends State<WorkspaceForms> {
   }
 
   Future<void> _run(Future<void> Function(Store) action) async {
+    if (_busy) return; // twice would make two
+    _busy = true;
     final s = context.read<Store>();
-    if (await s.attempt(() => action(s))) widget.onDone?.call();
+    final ok = await s.attempt(() => action(s));
+    _busy = false;
+    if (ok) widget.onDone?.call();
   }
 
   @override

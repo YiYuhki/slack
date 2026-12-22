@@ -60,11 +60,26 @@ async fn send_scheduled(st: &AppState) -> AppResult<bool> {
     };
     let new = messages::New {
         parent_id: parent,
-        ..messages::New::text(channel, user, body)
+        ..messages::New::text(channel, user, body.clone())
     };
-    // For example the author has left the channel since. Dropping it beats retrying forever.
+    // For example the author has left the channel since. Telling them beats retrying forever.
     if let Err(e) = messages::create(st, new).await {
         tracing::warn!("scheduled message {id} not sent: {e}");
+        let ws: Uuid = sqlx::query_scalar("SELECT workspace_id FROM channels WHERE id = $1")
+            .bind(channel)
+            .fetch_one(&mut *tx)
+            .await?;
+        let names = messages::mentioned_names(st, ws, std::iter::once(body.as_str())).await?;
+        let text = messages::brief(&body, &names);
+        sqlx::query(
+            "INSERT INTO reminders (user_id, workspace_id, body, remind_at)
+             VALUES ($1, $2, $3, now())",
+        )
+        .bind(user)
+        .bind(ws)
+        .bind(format!("예약한 메시지를 보내지 못했습니다: {text}"))
+        .execute(&mut *tx)
+        .await?;
     }
     sqlx::query("DELETE FROM scheduled_messages WHERE id = $1")
         .bind(id)

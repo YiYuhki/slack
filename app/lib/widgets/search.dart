@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../format.dart';
 import '../store.dart';
+import 'dialogs.dart';
 
 /// "보낸 사람: 철수 · 파일 있음", for the header of the results.
 String describeSearch(Store s, SearchQuery q) => [
@@ -56,25 +57,10 @@ class _SearchFiltersState extends State<_SearchFilters> {
     );
   }
 
-  Widget _choice(
-    String label,
-    String? value,
-    Map<String, String> options,
-    void Function(String?) onChanged,
-  ) => DropdownButtonFormField<String?>(
-    isExpanded: true,
-    initialValue: options.containsKey(value) ? value : null,
-    decoration: InputDecoration(labelText: label),
-    items: [
-      const DropdownMenuItem(child: Text('전체')),
-      for (final e in options.entries)
-        DropdownMenuItem(
-          value: e.key,
-          child: Text(e.value, overflow: TextOverflow.ellipsis),
-        ),
-    ],
-    onChanged: onChanged,
-  );
+  Future<void> _pickSender(Store s) async {
+    final id = await pickPerson(context, '보낸 사람', [...s.members.values]);
+    if (id != null && mounted) setState(() => _from = id);
+  }
 
   /// [offset] turns the last day searched into the exclusive end the server expects.
   Widget _date(
@@ -109,6 +95,7 @@ class _SearchFiltersState extends State<_SearchFilters> {
   Widget build(BuildContext context) {
     final s = context.read<Store>();
     return AlertDialog(
+      scrollable: true,
       title: const Text('상세 검색'),
       content: SizedBox(
         width: 400,
@@ -122,12 +109,42 @@ class _SearchFiltersState extends State<_SearchFilters> {
               decoration: const InputDecoration(labelText: '검색어 (비워 둘 수 있음)'),
               onSubmitted: (_) => _search(),
             ),
-            _choice('보낸 사람', _from, {
-              for (final m in s.members.values) m.id: m.name,
-            }, (v) => _from = v),
-            _choice('대화', _channel, {
-              for (final c in s.channels) c.id: '${c.isDm ? '' : '# '}${s.titleOf(c)}',
-            }, (v) => _channel = v),
+            InkWell(
+              onTap: () => _pickSender(s),
+              child: InputDecorator(
+                decoration: InputDecoration(
+                  labelText: '보낸 사람',
+                  suffixIcon: _from == null
+                      ? const Icon(Icons.arrow_drop_down)
+                      : IconButton(
+                          tooltip: '보낸 사람 지우기',
+                          onPressed: () => setState(() => _from = null),
+                          icon: const Icon(Icons.close),
+                        ),
+                ),
+                child: Text(
+                  _from == null ? '전체' : s.nameOf(_from!),
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ),
+            DropdownButtonFormField<String?>(
+              isExpanded: true,
+              initialValue: s.channelById(_channel ?? '')?.id,
+              decoration: const InputDecoration(labelText: '대화'),
+              items: [
+                const DropdownMenuItem(child: Text('전체')),
+                for (final c in s.channels)
+                  DropdownMenuItem(
+                    value: c.id,
+                    child: Text(
+                      '${c.isDm ? '' : '# '}${s.titleOf(c)}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+              ],
+              onChanged: (v) => _channel = v,
+            ),
             Row(
               spacing: 8,
               children: [

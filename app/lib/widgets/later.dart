@@ -129,7 +129,7 @@ void showLater(BuildContext context) {
               ? null
               : () {
                   Navigator.pop(context);
-                  s.openMessage(r.channelId!, r.messageId!);
+                  s.openMessage(r.channelId!, r.messageId!, parentId: r.parentId);
                 },
         );
       },

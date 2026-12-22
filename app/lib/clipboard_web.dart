@@ -1,18 +1,21 @@
 import 'dart:js_interop';
-import 'dart:typed_data';
 
 import 'package:web/web.dart' as web;
 
-typedef PastedFile = ({String name, Uint8List bytes});
+import 'api.dart';
 
 /// Browsers only expose the clipboard through the paste event.
-Future<List<PastedFile>> readPastedFiles() async => [];
+Future<List<PickedFile>> readPastedFiles() async => [];
 
 /// Returns a function that stops listening.
-void Function() listenForPastedFiles(void Function(List<PastedFile>) onFiles) {
+void Function() listenForPastedFiles(void Function(List<PickedFile>) onFiles) {
   Future<void> read(List<web.File> files) async => onFiles([
     for (final f in files)
-      (name: f.name, bytes: (await f.arrayBuffer().toDart).toDart.asUint8List()),
+      await pick(
+        f.name,
+        Future.value(f.size),
+        () async => (await f.arrayBuffer().toDart).toDart.asUint8List(),
+      ),
   ]);
   final listener = (web.ClipboardEvent e) {
     final list = e.clipboardData?.files;

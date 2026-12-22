@@ -77,6 +77,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
 
   ServerConfig config = const ServerConfig();
   bool booting = true, connected = false;
+
+  /// There is a session, but the server could not be reached to resume it.
+  bool offline = false;
   Me? me;
   List<Workspace> workspaces = [];
   Workspace? workspace;
@@ -96,6 +99,9 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   /// Message to point out after jumping to it.
   String? highlighted;
   List<Message>? thread;
+
+  /// Whether [thread] has all replies, or only the latest.
+  bool threadComplete = true;
 
   /// Where the "new messages" line goes in the open channel; fixed while it stays open.
   DateTime? unreadFrom;
@@ -125,13 +131,26 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     final prefs = await SharedPreferences.getInstance();
     if (!kIsWeb) apiBase = prefs.getString('server') ?? apiBase;
     api.token = prefs.getString('token');
+    await resume();
+  }
+
+  /// Continues the session of last time, if there is one.
+  Future<void> resume() async {
+    booting = true;
+    offline = false;
+    notifyListeners();
     await loadConfig();
     if (api.token != null) {
       try {
         me = Me.fromJson(await api.get('/me'));
         await _enter();
       } on ApiException catch (e) {
-        if (e.status == 401) await logout();
+        if (e.status == 401) {
+          await logout();
+        } else if (workspace == null) {
+          me = null;
+          offline = true;
+        }
         notices.add(e.message);
       }
     }
@@ -231,6 +250,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     _live = null;
     api.token = null;
     me = null;
+    offline = false;
     workspaces = [];
     drafts.clear();
     _files.clear();
@@ -415,6 +435,13 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   bool get isOwner => myMembership?.role == 'owner';
 
   String nameOf(String userId) => members[userId]?.name ?? '알 수 없음';
+
+  /// For a tooltip, which has no room for hundreds.
+  String namesOf(List<String> ids) => [
+    ids.take(20).map(nameOf).join(', '),
+    if (ids.length > 20) '외 ${ids.length - 20}명',
+  ].join(' ');
+
   String authorOf(Message m) => m.botName ?? nameOf(m.userId);
 
   List<String> dmOthers(Channel c) => [...c.dmUserIds.where((id) => !isMe(id))];
@@ -473,7 +500,12 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       await _loadAround(channel, target);
       if (history(channel).atEnd) await _markRead(channel);
     });
-    if (parentId != null) await openThread(parentId);
+    if (parentId == null) return;
+    await openThread(parentId);
+    bool found() => thread?.any((m) => m.id == message) ?? false;
+    while (threadId == parentId && !threadComplete && !found()) {
+      if (!await loadOlderReplies()) break;
+    }
   }
 
   Future<void> openFromFeed(Message m) =>
@@ -542,13 +574,34 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     await attempt(_loadThread);
   }
 
+  static const _replies = 200;
+
   Future<void> _loadThread() async {
     final id = threadId;
-    final list = listOf(await api.get('/messages/$id/thread'), Message.fromJson);
-    if (threadId != id) return;
+    List<Message> list;
+    int seen, tries = 0;
+    do {
+      seen = _messagesSeen; // see reloadChannels
+      list = listOf(await api.get('/messages/$id/thread'), Message.fromJson);
+      if (threadId != id) return;
+    } while (seen != _messagesSeen && ++tries < 3);
     thread = list;
+    threadComplete = list.length <= _replies;
     notifyListeners();
   }
+
+  Future<bool> loadOlderReplies() => attempt(() async {
+    final id = threadId, first = thread?.elementAtOrNull(1)?.id;
+    if (first == null) return;
+    final page = listOf(
+      await api.get('/messages/$id/thread?before=$first'),
+      Message.fromJson,
+    );
+    if (threadId != id || thread?.elementAtOrNull(1)?.id != first) return;
+    thread = [...page, ...thread!.skip(1)];
+    threadComplete = page.length <= _replies;
+    notifyListeners();
+  });
 
   void closeThread() {
     threadId = null;
@@ -593,6 +646,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     final h = history(id);
     final page = await _fetch(id, '?around=$message');
     final at = page.indexWhere((m) => m.id == message);
+    if (at < 0) return _loadLatest(id); // gone, or not shown in the channel
     final newer = page.length - 1 - at;
     h
       ..items = page
@@ -940,6 +994,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         _onCreated(
           Message.fromJson(e['message']),
           e['workspace_id'],
+          names: e['names'] ?? const {},
           mentionsMe: (e['mentioned'] as List).contains(me?.id),
           notify: (e['notify'] as List).contains(me?.id),
         );
@@ -1004,13 +1059,16 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   void _onCreated(
     Message m,
     String workspaceId, {
+    required Json names,
     required bool mentionsMe,
     required bool notify,
   }) {
     if (workspaceId != workspace?.id) {
       final name = workspaces.where((w) => w.id == workspaceId).firstOrNull?.name;
       if (notify && !isMine(m)) {
-        final text = m.body.isEmpty ? '파일을 보냈습니다' : plain(m);
+        final text = m.body.isEmpty
+            ? '파일을 보냈습니다'
+            : decodeMentions(m.body, (id) => names[id] ?? '알 수 없음');
         _alert(name ?? '새 메시지', text, m.channelId, workspaceId: workspaceId);
       }
       return;
@@ -1080,6 +1138,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final c = channel;
     if (state != AppLifecycleState.resumed) _flushRead();
+    if (state == AppLifecycleState.resumed && offline) resume();
     if (state == AppLifecycleState.resumed && c != null && c.unread > 0) {
       attempt(() => _markRead(c.id));
     }

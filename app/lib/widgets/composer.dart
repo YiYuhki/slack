@@ -207,14 +207,15 @@ class ComposerState extends State<Composer> {
 
   Future<void> _attach() async => addFiles([
     for (final f in await FilePicker.pickFiles())
-      (name: f.name, bytes: await f.readAsBytes()),
+      await pick(f.name, f.length(), f.readAsBytes),
   ]);
 
-  Future<void> addFiles(List<({String name, Uint8List bytes})> files) async {
+  Future<void> addFiles(List<PickedFile> files) async {
     if (!mounted || widget.editing != null) return;
     final uploads = [
       for (final f in files)
-        if (f.bytes.length <= maxUpload) _Upload(f.name, f.bytes),
+        if (f.bytes case final bytes? when bytes.length <= maxUpload)
+          _Upload(f.name, bytes),
     ];
     if (uploads.length < files.length) {
       _store.notices.add('${maxUpload >> 20}MB가 넘는 파일은 첨부할 수 없습니다');
@@ -297,6 +298,8 @@ class ComposerState extends State<Composer> {
     if (!ok) {
       _text.text = _text.text.isEmpty ? raw : '$raw\n${_text.text}';
       setState(() => _files.insertAll(0, files));
+    } else if (_broadcast) {
+      setState(() => _broadcast = false); // meant for that one reply
     }
     _focus.requestFocus();
   }
@@ -353,7 +356,7 @@ class ComposerState extends State<Composer> {
                                   strokeWidth: 2,
                                 )
                               : f.file!.isImage
-                              ? Image.memory(f.bytes, fit: BoxFit.cover)
+                              ? Image.memory(f.bytes, fit: BoxFit.cover, cacheHeight: 96)
                               : const Icon(Icons.insert_drive_file_outlined),
                           label: Text(f.name),
                           onDeleted: () => setState(() => _files.remove(f)),

@@ -9,6 +9,7 @@ import 'common.dart';
 void showAddWorkspace(BuildContext context) => showDialog(
   context: context,
   builder: (context) => AlertDialog(
+    scrollable: true,
     title: const Text('워크스페이스 추가'),
     content: SizedBox(
       width: 360,
@@ -69,6 +70,7 @@ class _FormDialogState extends State<FormDialog> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true, // a keyboard leaves little room
     title: Text(widget.title),
     content: SizedBox(
       width: 380,
@@ -132,10 +134,13 @@ class _ListDialogState<T> extends State<ListDialog<T>> {
     _load();
   }
 
-  Future<void> _load() => context.read<Store>().attempt(() async {
-    final items = await widget.load();
-    if (mounted) setState(() => _items = items);
-  });
+  Future<void> _load() async {
+    final ok = await context.read<Store>().attempt(() async {
+      final items = await widget.load();
+      if (mounted) setState(() => _items = items);
+    });
+    if (!ok && mounted && _items == null) Navigator.pop(context);
+  }
 
   @override
   Widget build(BuildContext context) => AlertDialog(
@@ -273,16 +278,25 @@ class _PersonTile extends StatelessWidget {
   }
 }
 
+/// Returns the id of one person.
+Future<String?> pickPerson(BuildContext context, String title, List<Member> people) =>
+    showDialog<String>(
+      context: context,
+      builder: (_) => _PeoplePicker(title: title, people: people),
+    );
+
+/// Picks several people for [action], or without one a single person to return.
 class _PeoplePicker extends StatefulWidget {
   const _PeoplePicker({
     required this.title,
-    required this.action,
     required this.people,
-    required this.onSubmit,
+    this.action,
+    this.onSubmit,
   });
-  final String title, action;
+  final String title;
+  final String? action;
   final List<Member> people;
-  final Future<void> Function(List<String>) onSubmit;
+  final Future<void> Function(List<String>)? onSubmit;
 
   @override
   State<_PeoplePicker> createState() => _PeoplePickerState();
@@ -293,21 +307,28 @@ class _PeoplePickerState extends State<_PeoplePicker> {
   String _query = '';
 
   Future<void> _submit() async {
-    final ok = await context.read<Store>().attempt(() => widget.onSubmit([..._selected]));
+    final ok = await context.read<Store>().attempt(
+      () => widget.onSubmit!([..._selected]),
+    );
     if (ok && mounted) Navigator.pop(context);
   }
 
   @override
   Widget build(BuildContext context) {
     final q = _query.toLowerCase();
-    final shown = widget.people.where(
-      (m) => m.name.toLowerCase().contains(q) || m.email.toLowerCase().contains(q),
-    );
+    final shown = [
+      ...widget.people.where(
+        (m) => m.name.toLowerCase().contains(q) || m.email.toLowerCase().contains(q),
+      ),
+    ];
+    final media = MediaQuery.of(context);
+    final room = media.size.height - media.viewInsets.bottom - 230;
     return AlertDialog(
+      scrollable: true,
       title: Text(widget.title),
       content: SizedBox(
         width: 380,
-        height: 360,
+        height: room.clamp(140, 360),
         child: Column(
           children: [
             TextField(
@@ -316,21 +337,26 @@ class _PeoplePickerState extends State<_PeoplePicker> {
               onChanged: (v) => setState(() => _query = v),
             ),
             Expanded(
-              child: ListView(
-                children: [
-                  for (final m in shown)
-                    _PersonTile(
-                      m,
-                      trailing: Icon(
-                        _selected.contains(m.id)
-                            ? Icons.check_circle
-                            : Icons.circle_outlined,
-                      ),
-                      onTap: () => setState(() {
-                        if (!_selected.remove(m.id)) _selected.add(m.id);
-                      }),
-                    ),
-                ],
+              child: ListView.builder(
+                itemCount: shown.length,
+                itemBuilder: (_, i) {
+                  final m = shown[i];
+                  return _PersonTile(
+                    m,
+                    trailing: widget.action == null
+                        ? null
+                        : Icon(
+                            _selected.contains(m.id)
+                                ? Icons.check_circle
+                                : Icons.circle_outlined,
+                          ),
+                    onTap: widget.action == null
+                        ? () => Navigator.pop(context, m.id)
+                        : () => setState(() {
+                            if (!_selected.remove(m.id)) _selected.add(m.id);
+                          }),
+                  );
+                },
               ),
             ),
           ],
@@ -338,10 +364,11 @@ class _PeoplePickerState extends State<_PeoplePicker> {
       ),
       actions: [
         TextButton(onPressed: () => Navigator.pop(context), child: const Text('취소')),
-        FilledButton(
-          onPressed: _selected.isEmpty ? null : _submit,
-          child: Text(widget.action),
-        ),
+        if (widget.action case final action?)
+          FilledButton(
+            onPressed: _selected.isEmpty ? null : _submit,
+            child: Text(action),
+          ),
       ],
     );
   }

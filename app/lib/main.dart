@@ -51,6 +51,7 @@ class _MaruAppState extends State<MaruApp> {
           Store(booting: true) => const Scaffold(
             body: Center(child: CircularProgressIndicator()),
           ),
+          Store(offline: true) => const OfflineScreen(),
           Store(me: null) => const SignInScreen(),
           Store(workspace: null) => const WorkspaceSetupScreen(),
           _ => const HomeScreen(),

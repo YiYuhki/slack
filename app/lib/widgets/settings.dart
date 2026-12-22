@@ -18,7 +18,7 @@ void showAvatarEditor(BuildContext context) {
           child: const Text('사진 선택'),
           onPressed: () async {
             Navigator.pop(context);
-            final image = await pickImage();
+            final image = await pickImage(s.notices);
             if (image != null) await s.attempt(() => s.setAvatar(image));
           },
         ),
@@ -99,6 +99,7 @@ class _NotificationSettings extends StatelessWidget {
     );
     final now = DateTime.now();
     return AlertDialog(
+      scrollable: true,
       title: const Text('알림 설정'),
       content: SizedBox(
         width: 400,
@@ -123,13 +124,14 @@ class _NotificationSettings extends StatelessWidget {
               onChanged: (on) => on ? quiet(22 * 60, 8 * 60) : quiet(null, null),
             ),
             if (start != null && end != null)
-              Row(
+              Wrap(
                 spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
                 children: [
                   timeButton(start, (v) => quiet(v, end)),
-                  const Text('부터'),
+                  const Text('~'),
                   timeButton(end, (v) => quiet(start, v)),
-                  const Text('까지'),
                 ],
               ),
             const Divider(height: 20),

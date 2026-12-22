@@ -35,6 +35,16 @@ String? parseServer(String input) {
 /// Largest file the server accepts.
 const maxUpload = 25 * 1024 * 1024;
 
+/// A file the user chose; without [bytes] when it is over [maxUpload].
+typedef PickedFile = ({String name, Uint8List? bytes});
+
+/// Looks at the size first: a film would not fit in memory.
+Future<PickedFile> pick(
+  String name,
+  Future<int?> length,
+  Future<Uint8List> Function() read,
+) async => (name: name, bytes: (await length ?? 0) > maxUpload ? null : await read());
+
 class ApiException implements Exception {
   ApiException(this.status, this.message);
   final int status;
@@ -87,7 +97,12 @@ class Api {
       }
       return http.Response.fromStream(await _client.send(req));
     }, timeout: timeout);
-    return res.bodyBytes.isEmpty ? null : jsonDecode(utf8.decode(res.bodyBytes));
+    if (res.bodyBytes.isEmpty) return null;
+    try {
+      return jsonDecode(utf8.decode(res.bodyBytes));
+    } on FormatException {
+      throw ApiException(0, '마루 서버의 응답이 아닙니다. 서버 주소를 확인하세요');
+    }
   }
 
   Future<dynamic> get(String path) => call('GET', path);

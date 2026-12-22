@@ -282,7 +282,7 @@ class _ReactionChip extends StatelessWidget {
     final scheme = Theme.of(context).colorScheme;
     final mine = reaction.userIds.any(s.isMe);
     return Tooltip(
-      message: reaction.userIds.map(s.nameOf).join(', '),
+      message: s.namesOf(reaction.userIds),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
         onTap: () => s.attempt(() => s.react(message, reaction.emoji)),

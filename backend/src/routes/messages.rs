@@ -284,20 +284,40 @@ async fn newer(
     .await?)
 }
 
+#[derive(Deserialize)]
+pub struct Replies {
+    before: Option<Uuid>,
+}
+
+const REPLIES: i64 = 200;
+
+/// The first message and then up to 200 replies, oldest first: the latest, or those before one.
+/// Fewer mean that the beginning was reached.
 pub async fn thread(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     Path(id): Path<Uuid>,
+    Query(page): Query<Replies>,
 ) -> AppResult<Json<Vec<Message>>> {
-    let parent = load(&st.db, id).await?;
+    let mut rows: Vec<Message> = sqlx::query_as("SELECT * FROM messages WHERE id = $1")
+        .bind(id)
+        .fetch_all(&st.db)
+        .await?;
+    let parent = rows.first().ok_or(AppError::NotFound)?;
     channel_access(&st.db, parent.channel_id, user).await?;
-    let rows = sqlx::query_as(
-        "SELECT * FROM messages WHERE id = $1 OR parent_id = $1
-         ORDER BY parent_id IS NOT NULL, created_at, id",
+    let mut replies: Vec<Message> = sqlx::query_as(
+        "SELECT * FROM messages
+         WHERE parent_id = $1 AND ($2::uuid IS NULL OR
+               (created_at, id) < (SELECT created_at, id FROM messages WHERE id = $2))
+         ORDER BY created_at DESC, id DESC LIMIT $3",
     )
     .bind(id)
+    .bind(page.before)
+    .bind(REPLIES)
     .fetch_all(&st.db)
     .await?;
+    replies.reverse();
+    rows.append(&mut replies);
     Ok(Json(hydrate(&st.db, rows).await?))
 }
 
@@ -495,11 +515,14 @@ pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
             .fetch_all(&st.db)
             .await?;
     let notify = recipients(st, &msg).await?;
+    // For those looking at another workspace, who do not know its members.
+    let names =
+        mentioned_names(st, access.workspace_id, std::iter::once(msg.body.as_str())).await?;
     st.emit_channel(
         new.channel_id,
         json!({
             "type": "message_created", "workspace_id": access.workspace_id, "message": msg,
-            "mentioned": mentioned, "notify": notify,
+            "mentioned": mentioned, "notify": notify, "names": names,
         }),
     )
     .await?;
@@ -512,7 +535,7 @@ pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
     )
     .bind(new.user_id)
     .bind(new.channel_id)
-    .bind(plain(st, &msg.body).await?)
+    .bind(brief(&msg.body, &names))
     .fetch_one(&st.db)
     .await?;
     let sender = new.bot_name.clone().unwrap_or_else(|| author.clone());
@@ -564,15 +587,22 @@ async fn recipients(st: &AppState, m: &Message) -> AppResult<Vec<Uuid>> {
     .await?)
 }
 
-/// Names of everyone mentioned in the texts, for `with_names`.
+/// Names of the workspace's people mentioned in the texts, for `with_names`. Anybody else's id
+/// can be typed too, but tells nothing.
 pub async fn mentioned_names(
     st: &AppState,
+    ws: Uuid,
     bodies: impl Iterator<Item = &str>,
 ) -> AppResult<HashMap<Uuid, String>> {
     let ids: Vec<Uuid> = bodies.flat_map(|b| parse_mentions(b).users).collect();
     let names: Vec<(Uuid, String)> =
-        sqlx::query_as("SELECT id, display_name FROM users WHERE id = ANY($1)")
+        sqlx::query_as(
+            "SELECT id, display_name FROM users u WHERE id = ANY($1) AND (
+                 EXISTS (SELECT 1 FROM workspace_members WHERE user_id = u.id AND workspace_id = $2)
+                 OR EXISTS (SELECT 1 FROM former_members WHERE user_id = u.id AND workspace_id = $2))",
+        )
             .bind(&ids)
+            .bind(ws)
             .fetch_all(&st.db)
             .await?;
     Ok(names.into_iter().collect())
@@ -590,9 +620,8 @@ pub fn with_names(body: &str, names: &HashMap<Uuid, String>) -> String {
 }
 
 /// For notifications.
-async fn plain(st: &AppState, body: &str) -> AppResult<String> {
-    let names = mentioned_names(st, std::iter::once(body)).await?;
-    Ok(with_names(body, &names).chars().take(300).collect())
+pub fn brief(body: &str, names: &HashMap<Uuid, String>) -> String {
+    with_names(body, names).chars().take(300).collect()
 }
 
 /// Fetches link previews in the background and updates the message when any are found.
@@ -977,6 +1006,8 @@ pub async fn search(
     Query(req): Query<Search>,
 ) -> AppResult<Json<Vec<Message>>> {
     require_workspace(&st.db, ws, user).await?;
+    // The most expensive read there is.
+    throttle(&st, &format!("search:{user}"), 60, 1).await?;
     let found = matches(&st, ws, user, &req).await?;
     let ids: Vec<Uuid> = found.into_iter().map(|(id, _)| id).collect();
     Ok(Json(by_ids(&st, &ids).await?))

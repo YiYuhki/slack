@@ -1,21 +1,21 @@
 import 'dart:io';
-import 'dart:typed_data';
 
 import 'package:pasteboard/pasteboard.dart';
 
-typedef PastedFile = ({String name, Uint8List bytes});
+import 'api.dart';
 
 /// Reads the clipboard on demand; the composer calls it when Ctrl/Cmd+V is pressed.
-Future<List<PastedFile>> readPastedFiles() async {
+Future<List<PickedFile>> readPastedFiles() async {
   try {
     final paths = await Pasteboard.files();
     if (paths.isNotEmpty) {
       return [
         for (final p in paths)
           if (await FileSystemEntity.isFile(p))
-            (
-              name: p.split(Platform.pathSeparator).last,
-              bytes: await File(p).readAsBytes(),
+            await pick(
+              p.split(Platform.pathSeparator).last,
+              File(p).length(),
+              File(p).readAsBytes,
             ),
       ];
     }
@@ -27,4 +27,4 @@ Future<List<PastedFile>> readPastedFiles() async {
 }
 
 /// Only browsers deliver pastes as events.
-void Function() listenForPastedFiles(void Function(List<PastedFile>) onFiles) => () {};
+void Function() listenForPastedFiles(void Function(List<PickedFile>) onFiles) => () {};

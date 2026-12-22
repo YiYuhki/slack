@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,10 +11,14 @@ import '../store.dart';
 import 'common.dart';
 import 'dialogs.dart';
 
-Future<({String name, Uint8List bytes})?> pickImage() async {
+Future<({String name, Uint8List bytes})?> pickImage(StreamSink<String> notices) async {
   final picked = await FilePicker.pickFiles(type: FileType.image);
   if (picked.isEmpty) return null;
-  return (name: picked.first.name, bytes: await picked.first.readAsBytes());
+  final f = picked.first;
+  final (:name, :bytes) = await pick(f.name, f.length(), f.readAsBytes);
+  if (bytes != null) return (name: name, bytes: bytes);
+  notices.add('${maxUpload >> 20}MB가 넘는 파일은 쓸 수 없습니다');
+  return null;
 }
 
 void showRename(BuildContext context) {
@@ -150,7 +156,7 @@ void showEmojiManager(BuildContext context) {
       },
       addLabel: '이모지 추가',
       onAdd: (context, reload) async {
-        final image = await pickImage();
+        final image = await pickImage(s.notices);
         if (image == null || !context.mounted) return;
         showDialog(
           context: context,

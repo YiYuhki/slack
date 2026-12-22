@@ -131,12 +131,15 @@ pub struct Reminder {
     /// Set together with `message_id`: where the message is.
     pub channel_id: Option<Uuid>,
     pub message_id: Option<Uuid>,
+    /// Set when that message is a reply.
+    parent_id: Option<Uuid>,
     pub body: String,
     pub remind_at: DateTime<Utc>,
     pub delivered: bool,
 }
 
-const REMINDER: &str = "SELECT r.id, r.workspace_id, m.channel_id, r.message_id, r.body,
+const REMINDER: &str =
+    "SELECT r.id, r.workspace_id, m.channel_id, r.message_id, m.parent_id, r.body,
     r.remind_at, r.delivered FROM reminders r LEFT JOIN messages m ON m.id = r.message_id";
 
 impl Reminder {

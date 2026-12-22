@@ -168,7 +168,7 @@ struct Transcript {
 
 impl Transcript {
     /// The caller has checked that the person may read all of `ids`.
-    async fn load(st: &AppState, ids: &[Uuid], locale: &Locale) -> AppResult<Self> {
+    async fn load(st: &AppState, ws: Uuid, ids: &[Uuid], locale: &Locale) -> AppResult<Self> {
         let mut lines: Vec<Line> = sqlx::query_as(
             "SELECT m.id, m.channel_id, m.parent_id, c.name AS channel,
                     coalesce(m.bot_name, u.display_name) AS author,
@@ -183,7 +183,8 @@ impl Transcript {
         .bind(ids)
         .fetch_all(&st.db)
         .await?;
-        let names = messages::mentioned_names(st, lines.iter().map(|l| l.body.as_str())).await?;
+        let names =
+            messages::mentioned_names(st, ws, lines.iter().map(|l| l.body.as_str())).await?;
         let (mut total, mut kept) = (0, 0);
         for l in &mut lines {
             l.body = shorten(&messages::with_names(&l.body, &names));
@@ -297,7 +298,7 @@ pub async fn ask(
         let input = json!({ "now": locale.now(), "asked_by": asker, "question": question });
         let plan: Plan = ai.json(PLAN, input.to_string(), Effort::Low).await?;
         let found = find(&st, ws, user, &plan, &locale).await?;
-        let script = Transcript::load(&st, &with_context(&st, &found).await?, &locale).await?;
+        let script = Transcript::load(&st, ws, &with_context(&st, &found).await?, &locale).await?;
         if script.lines.is_empty() {
             let text = "참여 중인 대화에서 관련된 메시지를 찾지 못했습니다. 다른 말로 물어보세요.";
             return Ok((text.to_owned(), vec![]));
@@ -486,7 +487,7 @@ async fn read(
     .await?;
     let more = ids.len() as i64 > MAX_MESSAGES;
     ids.truncate(MAX_MESSAGES as usize);
-    let mut script = Transcript::load(st, &ids, &req.locale).await?;
+    let mut script = Transcript::load(st, ws, &ids, &req.locale).await?;
     script.partial |= more;
     if script.lines.is_empty() {
         return Err(bad("살펴볼 메시지가 없습니다"));

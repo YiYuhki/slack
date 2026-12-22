@@ -194,10 +194,12 @@ test('messages, threads, reactions and unread counts arrive live', async () => {
   await live.next((e) => e.type === 'ready');
   const send = (body, extra) => ann.api('POST', `/channels/${general.id}/messages`, { body, ...extra });
 
-  const root = await send(`안녕하세요 <@${bob.id}>`);
+  const stranger = await person('Stranger');
+  const root = await send(`안녕하세요 <@${bob.id}> <@${stranger.id}>`);
   const got = await live.next((e) => e.type === 'message_created');
   assert.equal(got.message.id, root.id);
   assert.deepEqual(got.mentioned, [bob.id]);
+  assert.deepEqual(got.names, { [bob.id]: 'Bob' }, 'and not who is behind any other id');
 
   const unread = async () =>
     (await bob.api('GET', `/workspaces/${ws.id}/channels`)).find((c) => c.id === general.id);
@@ -331,16 +333,30 @@ test('history pages without gaps or repeats', async () => {
 });
 
 test('pages around and after a message', async () => {
-  const c = await ann.api('POST', `/workspaces/${ws.id}/channels`, { name: 'jump' });
+  const p = await person('Jumper'); // the others would run into the limit on writing
+  const w = await p.api('POST', '/workspaces', { name: 'Jump' });
+  const [c] = await p.api('GET', `/workspaces/${w.id}/channels`);
   const ids = [];
   for (let i = 0; i < 70; i++) {
-    ids.push((await ann.api('POST', `/channels/${c.id}/messages`, { body: `${i}` })).id);
+    ids.push((await p.api('POST', `/channels/${c.id}/messages`, { body: `${i}` })).id);
   }
-  const page = async (q) => (await ann.api('GET', `/channels/${c.id}/messages?${q}`)).map((m) => +m.body);
+  const page = async (q) => (await p.api('GET', `/channels/${c.id}/messages?${q}`)).map((m) => +m.body);
   const around = await page(`around=${ids[35]}`);
   assert.deepEqual([around[0], around.at(-1), around.length], [10, 60, 51]);
   const next = await page(`after=${ids[60]}`);
   assert.deepEqual(next, [61, 62, 63, 64, 65, 66, 67, 68, 69]);
+});
+
+test('long threads come in pages', async () => {
+  const p = await person('Talker');
+  const w = await p.api('POST', '/workspaces', { name: 'Long' });
+  const [c] = await p.api('GET', `/workspaces/${w.id}/channels`);
+  const root = await p.api('POST', `/channels/${c.id}/messages`, { body: 'root' });
+  for (let i = 0; i < 205; i++) await p.api('POST', `/channels/${c.id}/messages`, { body: `${i}`, parent_id: root.id });
+  const last = await p.api('GET', `/messages/${root.id}/thread`);
+  assert.deepEqual([last.length, last[0].body, last[1].body, last.at(-1).body], [201, 'root', '5', '204']);
+  const first = await p.api('GET', `/messages/${root.id}/thread?before=${last[1].id}`);
+  assert.deepEqual(first.map((m) => m.body), ['root', '0', '1', '2', '3', '4']);
 });
 
 test('password reset signs out every device', async () => {
@@ -502,6 +518,10 @@ test('scheduled messages and reminders', async () => {
   const far = await bob.api('POST', path, { body: 'far', send_at: later });
   await ann.api('DELETE', `/scheduled/${far.id}`, undefined, 404);
   await bob.api('DELETE', `/scheduled/${far.id}`, undefined, 204);
+  const left = await ann.api('POST', `/workspaces/${ws.id}/channels`, { name: 'leaving' });
+  await bob.api('POST', `/channels/${left.id}/join`);
+  await bob.api('POST', `/channels/${left.id}/scheduled`, { body: `<@${ann.id}> 늦음`, send_at: soon() });
+  await bob.api('POST', `/channels/${left.id}/leave`, undefined, 204);
   await bob.api('POST', `/workspaces/${ws.id}/reminders`, { body: '회의', remind_at: soon() });
   // Two instances run the jobs; each item must still be delivered once.
   await new Promise((r) => setTimeout(r, 4500));
@@ -509,9 +529,14 @@ test('scheduled messages and reminders', async () => {
   assert.equal(count((e) => e.type === 'message_created' && e.message.body === '예약됨'), 1);
   assert.equal(count((e) => e.type === 'reminder' && e.reminder.body === '회의'), 1);
   assert.deepEqual(await bob.api('GET', `/workspaces/${ws.id}/scheduled`), []);
-  const [r] = await bob.api('GET', `/workspaces/${ws.id}/reminders`);
-  assert.equal(r.delivered, true);
-  await bob.api('DELETE', `/reminders/${r.id}`, undefined, 204);
+  assert.equal(count((e) => e.type === 'reminder' && /보내지 못했습니다: @Ann 늦음/.test(e.reminder.body)), 1);
+  const root = await ann.api('POST', `/channels/${general.id}/messages`, { body: 'root' });
+  const reply = await ann.api('POST', `/channels/${general.id}/messages`, { body: 'reply', parent_id: root.id });
+  const about = await bob.api('POST', `/workspaces/${ws.id}/reminders`, { body: 'x', message_id: reply.id, remind_at: later });
+  assert.deepEqual([about.message_id, about.parent_id], [reply.id, root.id]);
+  const all = await bob.api('GET', `/workspaces/${ws.id}/reminders`);
+  assert.deepEqual(all.map((r) => r.delivered), [true, true, false]);
+  for (const r of all) await bob.api('DELETE', `/reminders/${r.id}`, undefined, 204);
   live.ws.close();
 });
 
@@ -628,6 +653,9 @@ test('floods are limited', async () => {
   }));
   assert.ok(statuses.includes(429));
   assert.deepEqual([...new Set(statuses)].sort(), [200, 429]);
+  const searches = await Promise.all([...Array(90)].map(() =>
+    fetch(`${BASE}/api/workspaces/${w.id}/search?q=x`, { headers: { authorization: `Bearer ${p.token}` } })));
+  assert.deepEqual([...new Set(searches.map((r) => r.status))].sort(), [200, 429]);
 });
 
 test('every route refuses outsiders', async () => {

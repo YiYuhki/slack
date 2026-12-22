@@ -1,14 +1,13 @@
-import 'dart:typed_data';
-
 import 'package:desktop_drop/desktop_drop.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../api.dart';
 import '../notifier.dart';
 
 /// Lets files be dragged onto [child] from other programs.
 class FileDrop extends StatefulWidget {
   const FileDrop({super.key, required this.onFiles, required this.child});
-  final void Function(List<({String name, Uint8List bytes})>) onFiles;
+  final void Function(List<PickedFile>) onFiles;
   final Widget child;
 
   @override
@@ -22,7 +21,7 @@ class _FileDropState extends State<FileDrop> {
     setState(() => _over = false);
     final files = [
       for (final f in d.files)
-        if (f is! DropItemDirectory) (name: f.name, bytes: await f.readAsBytes()),
+        if (f is! DropItemDirectory) await pick(f.name, f.length(), f.readAsBytes),
     ];
     if (mounted) widget.onFiles(files);
   }

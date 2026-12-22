@@ -19,7 +19,7 @@ class PollView extends StatelessWidget {
       final mine = o.userIds.any(s.isMe);
       final share = voters == 0 ? 0.0 : o.userIds.length / voters;
       return Tooltip(
-        message: o.userIds.map(s.nameOf).join(', '),
+        message: s.namesOf(o.userIds),
         child: InkWell(
           borderRadius: BorderRadius.circular(8),
           onTap: poll.closed ? null : () => s.attempt(() => s.vote(message, i)),
@@ -148,39 +148,38 @@ class _PollEditorState extends State<_PollEditor> {
 
   @override
   Widget build(BuildContext context) => AlertDialog(
+    scrollable: true,
     title: const Text('투표 만들기'),
     content: SizedBox(
       width: 380,
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          spacing: 12,
-          children: [
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 12,
+        children: [
+          TextField(
+            controller: _question,
+            autofocus: true,
+            decoration: const InputDecoration(labelText: '질문'),
+          ),
+          for (final (i, c) in _options.indexed)
             TextField(
-              controller: _question,
-              autofocus: true,
-              decoration: const InputDecoration(labelText: '질문'),
+              controller: c,
+              maxLength: 100,
+              decoration: InputDecoration(labelText: '항목 ${i + 1}', counterText: ''),
             ),
-            for (final (i, c) in _options.indexed)
-              TextField(
-                controller: c,
-                maxLength: 100,
-                decoration: InputDecoration(labelText: '항목 ${i + 1}', counterText: ''),
-              ),
-            if (_options.length < 10)
-              TextButton.icon(
-                onPressed: () => setState(() => _options.add(TextEditingController())),
-                icon: const Icon(Icons.add),
-                label: const Text('항목 추가'),
-              ),
-            SwitchListTile(
-              contentPadding: EdgeInsets.zero,
-              title: const Text('여러 개 선택 가능'),
-              value: _multiple,
-              onChanged: (v) => setState(() => _multiple = v),
+          if (_options.length < 10)
+            TextButton.icon(
+              onPressed: () => setState(() => _options.add(TextEditingController())),
+              icon: const Icon(Icons.add),
+              label: const Text('항목 추가'),
             ),
-          ],
-        ),
+          SwitchListTile(
+            contentPadding: EdgeInsets.zero,
+            title: const Text('여러 개 선택 가능'),
+            value: _multiple,
+            onChanged: (v) => setState(() => _multiple = v),
+          ),
+        ],
       ),
     ),
     actions: [
