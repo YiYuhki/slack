@@ -385,8 +385,8 @@ pub async fn send(
     Ok(Json(create(&st, new).await?))
 }
 
-/// Far above what a person does by hand; every write reaches the whole channel.
-async fn limit_writes(st: &AppState, user: Uuid) -> AppResult<()> {
+/// Far above what a person does by hand; every write reaches a whole channel or workspace.
+pub async fn limit_writes(st: &AppState, user: Uuid) -> AppResult<()> {
     throttle(st, &format!("write:{user}"), 240, 1).await
 }
 
@@ -646,11 +646,17 @@ pub async fn edit(
         return Err(bad("메시지를 입력해 주세요"));
     }
     let mut tx = st.db.begin().await?;
-    sqlx::query("UPDATE messages SET body = $2, previews = '[]', edited_at = now() WHERE id = $1 AND NOT deleted")
-        .bind(id)
-        .bind(body)
-        .execute(&mut *tx)
-        .await?;
+    let edited = sqlx::query(
+        "UPDATE messages SET body = $2, previews = '[]', edited_at = now()
+         WHERE id = $1 AND NOT deleted",
+    )
+    .bind(id)
+    .bind(body)
+    .execute(&mut *tx)
+    .await?;
+    if edited.rows_affected() == 0 {
+        return Err(AppError::NotFound); // deleted a moment ago
+    }
     store_mentions(&mut tx, id, body).await?;
     tx.commit().await?;
     let msg = emit_updated(&st, id).await?;
@@ -674,6 +680,7 @@ pub async fn delete(
     AuthUser(user): AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
+    limit_writes(&st, user).await?;
     let msg = actionable(&st, id, user).await?;
     require_control(&st, &msg, user).await?;
     let mut tx = st.db.begin().await?;

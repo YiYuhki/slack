@@ -1,6 +1,7 @@
 //! Mobile push through Firebase Cloud Messaging (HTTP v1).
 use anyhow::Context;
 use chrono::{DateTime, Duration, Utc};
+use futures_util::{stream, StreamExt};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -128,17 +129,17 @@ pub fn notify(st: &AppState, users: Vec<Uuid>, note: Note) {
                 .fetch_all(&st.db)
                 .await
                 .unwrap_or_default();
-        for device in devices {
-            match push.send(&device, &note).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    let _ = sqlx::query("DELETE FROM device_tokens WHERE token = $1")
-                        .bind(&device)
-                        .execute(&st.db)
-                        .await;
-                }
-                Err(e) => tracing::warn!("push: {e:#}"),
+        // Several at a time: one by one, the last of a large channel would hear minutes later.
+        let send = async |device: String| match push.send(&device, &note).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let _ = sqlx::query("DELETE FROM device_tokens WHERE token = $1")
+                    .bind(&device)
+                    .execute(&st.db)
+                    .await;
             }
-        }
+            Err(e) => tracing::warn!("push: {e:#}"),
+        };
+        stream::iter(devices).for_each_concurrent(32, send).await;
     });
 }

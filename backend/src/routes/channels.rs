@@ -8,7 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{calls, channel_access, require_member, require_workspace, required};
+use super::{
+    calls, channel_access, messages::limit_writes, require_member, require_workspace, required,
+};
 use crate::{
     auth::AuthUser,
     error::{bad, AppError, AppResult},
@@ -146,6 +148,7 @@ pub async fn create(
     Path(ws): Path<Uuid>,
     Json(req): Json<Create>,
 ) -> AppResult<Json<Channel>> {
+    limit_writes(&st, user).await?;
     require_workspace(&st.db, ws, user).await?;
     let name = normalize_name(&req.name)?;
     let topic = check_topic(&req.topic)?;
@@ -191,6 +194,7 @@ pub async fn update(
     Path(id): Path<Uuid>,
     Json(req): Json<Update>,
 ) -> AppResult<Json<Channel>> {
+    limit_writes(&st, user).await?;
     let access = require_member(&st.db, id, user).await?;
     if access.kind == "dm" {
         return Err(bad("다이렉트 메시지는 수정할 수 없습니다"));
@@ -232,6 +236,7 @@ pub async fn open_dm(
     Path(ws): Path<Uuid>,
     Json(req): Json<Users>,
 ) -> AppResult<Json<Channel>> {
+    limit_writes(&st, user).await?;
     require_workspace(&st.db, ws, user).await?;
     let mut users = req.user_ids;
     users.push(user);
@@ -302,6 +307,7 @@ pub async fn join(
     AuthUser(user): AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Channel>> {
+    limit_writes(&st, user).await?;
     // channel_access only succeeds for non-members when the channel is public.
     let access = channel_access(&st.db, id, user).await?;
     insert_members(&st, id, &[user]).await?;
@@ -313,6 +319,7 @@ pub async fn leave(
     AuthUser(user): AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
+    limit_writes(&st, user).await?;
     let access = require_member(&st.db, id, user).await?;
     if access.kind == "dm" || access.is_default {
         return Err(bad("이 대화에서는 나갈 수 없습니다"));
@@ -343,6 +350,7 @@ pub async fn add_members(
     Path(id): Path<Uuid>,
     Json(req): Json<Users>,
 ) -> AppResult<StatusCode> {
+    limit_writes(&st, user).await?;
     let access = require_member(&st.db, id, user).await?;
     if access.kind == "dm" {
         return Err(bad("다이렉트 메시지에는 멤버를 추가할 수 없습니다"));

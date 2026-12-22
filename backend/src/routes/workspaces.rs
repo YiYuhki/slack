@@ -8,7 +8,10 @@ use serde_json::json;
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{calls, require_admin, require_workspace, required, role_of, users::random_token};
+use super::{
+    calls, messages::limit_writes, require_admin, require_workspace, required, role_of,
+    users::random_token,
+};
 use crate::{
     auth::{throttle, AuthUser},
     error::{bad, AppError, AppResult},
@@ -48,6 +51,7 @@ pub async fn create(
     AuthUser(user): AuthUser,
     Json(req): Json<Create>,
 ) -> AppResult<Json<Workspace>> {
+    limit_writes(&st, user).await?;
     let name = required(&req.name, 80, "워크스페이스 이름")?;
     let code = random_token(16);
     let mut tx = st.db.begin().await?;
@@ -127,8 +131,7 @@ pub async fn join(
     }
     tx.commit().await?;
     if added > 0 {
-        st.emit_workspace(ws.id, json!({ "type": "members_changed" }))
-            .await?;
+        emit_member(&st, ws.id, user).await?;
     }
     Ok(Json(ws))
 }
@@ -154,10 +157,20 @@ pub async fn members(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Vec<Member>>> {
     require_workspace(&st.db, id, user).await?;
-    Ok(Json(load_members(&st, id).await?))
+    Ok(Json(load_members(&st, id, None).await?))
 }
 
-pub async fn load_members(st: &AppState, id: Uuid) -> AppResult<Vec<Member>> {
+/// Tells the workspace about one member who came, left or has a new role. Carries the member:
+/// thousands of people must not refetch the whole list for it.
+pub async fn emit_member(st: &AppState, ws: Uuid, user: Uuid) -> AppResult<()> {
+    for member in load_members(st, ws, Some(user)).await? {
+        let event = json!({ "type": "member_changed", "workspace_id": ws, "member": member });
+        st.emit_workspace(ws, event).await?;
+    }
+    Ok(())
+}
+
+pub async fn load_members(st: &AppState, id: Uuid, only: Option<Uuid>) -> AppResult<Vec<Member>> {
     Ok(sqlx::query_as(
         "SELECT * FROM (
          SELECT u.id, u.display_name, u.email, u.avatar_color, u.avatar_file, u.status_emoji,
@@ -169,9 +182,10 @@ pub async fn load_members(st: &AppState, id: Uuid) -> AppResult<Vec<Member>> {
          SELECT u.id, u.display_name, '', u.avatar_color, NULL, '', '', 'former', false
          FROM former_members f JOIN users u ON u.id = f.user_id
          WHERE f.workspace_id = $1
-         ) everyone ORDER BY role <> 'former', display_name, id",
+         ) everyone WHERE $2::uuid IS NULL OR id = $2 ORDER BY role <> 'former', display_name, id",
     )
     .bind(id)
+    .bind(only)
     .fetch_all(&st.db)
     .await?)
 }
@@ -182,6 +196,7 @@ pub async fn rename(
     Path(id): Path<Uuid>,
     Json(req): Json<Create>,
 ) -> AppResult<StatusCode> {
+    limit_writes(&st, user).await?;
     require_admin(&st.db, id, user).await?;
     sqlx::query("UPDATE workspaces SET name = $2 WHERE id = $1")
         .bind(id)
@@ -199,6 +214,7 @@ pub async fn rotate_invite(
     AuthUser(user): AuthUser,
     Path(id): Path<Uuid>,
 ) -> AppResult<StatusCode> {
+    limit_writes(&st, user).await?;
     require_admin(&st.db, id, user).await?;
     new_invite(&st, id).await?;
     Ok(StatusCode::NO_CONTENT)
@@ -226,6 +242,7 @@ pub async fn set_role(
     Path((id, target)): Path<(Uuid, Uuid)>,
     Json(req): Json<SetRole>,
 ) -> AppResult<StatusCode> {
+    limit_writes(&st, user).await?;
     if role_of(&st.db, id, user).await? != "owner" {
         return Err(AppError::Forbidden);
     }
@@ -238,7 +255,8 @@ pub async fn set_role(
         ));
     }
     let mut tx = st.db.begin().await?;
-    if req.role == "owner" {
+    let owner_changed = req.role == "owner";
+    if owner_changed {
         // Conditional, so two concurrent transfers cannot leave two owners.
         let demoted = sqlx::query(
             "UPDATE workspace_members SET role = 'admin'
@@ -265,8 +283,10 @@ pub async fn set_role(
         return Err(AppError::NotFound);
     }
     tx.commit().await?;
-    st.emit_workspace(id, json!({ "type": "members_changed" }))
-        .await?;
+    emit_member(&st, id, target).await?;
+    if owner_changed {
+        emit_member(&st, id, user).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -314,8 +334,7 @@ pub async fn remove_member(
     }
     st.publish(&[target], json!({ "type": "workspaces_changed" }))
         .await?;
-    st.emit_workspace(id, json!({ "type": "members_changed" }))
-        .await?;
+    emit_member(&st, id, target).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

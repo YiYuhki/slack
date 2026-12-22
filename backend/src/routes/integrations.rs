@@ -44,6 +44,7 @@ pub async fn create_webhook(
     Path(channel): Path<Uuid>,
     Json(req): Json<NewWebhook>,
 ) -> AppResult<Json<Webhook>> {
+    messages::limit_writes(&st, user).await?;
     let access = require_member(&st.db, channel, user).await?;
     let name = required(&req.name, 80, "이름")?;
     let url = req.url.filter(|u| !u.trim().is_empty());
@@ -340,6 +341,7 @@ pub async fn add_emoji(
     Path(ws): Path<Uuid>,
     Json(req): Json<NewEmoji>,
 ) -> AppResult<StatusCode> {
+    messages::limit_writes(&st, user).await?;
     require_workspace(&st.db, ws, user).await?;
     let name = req.name.trim().trim_matches(':').to_lowercase();
     if !valid_emoji_name(&name) {
@@ -367,6 +369,7 @@ pub async fn delete_emoji(
     AuthUser(user): AuthUser,
     Path((ws, name)): Path<(Uuid, String)>,
 ) -> AppResult<StatusCode> {
+    messages::limit_writes(&st, user).await?;
     require_workspace(&st.db, ws, user).await?;
     let mine: bool = sqlx::query_scalar(
         "SELECT created_by = $3 FROM custom_emoji WHERE workspace_id = $1 AND name = $2",

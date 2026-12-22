@@ -9,7 +9,7 @@ use jsonwebtoken::{encode, EncodingKey, Header};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::require_member;
+use super::{messages::limit_writes, require_member};
 use crate::{
     auth::AuthUser,
     error::{AppError, AppResult},
@@ -33,6 +33,7 @@ pub async fn join(
     AuthUser(user): AuthUser,
     Path(channel): Path<Uuid>,
 ) -> AppResult<Json<Value>> {
+    limit_writes(&st, user).await?;
     let lk = st.cfg.livekit.as_ref().ok_or(AppError::NotFound)?;
     let access = require_member(&st.db, channel, user).await?;
     let (name, others): (String, i64) = sqlx::query_as(
@@ -178,6 +179,52 @@ async fn room_service(
     };
     send.await
         .map_err(|e: reqwest::Error| AppError::Internal(e.into()))
+}
+
+/// Puts out people in calls of channels they are not in, forever. Whoever is removed still holds
+/// a token that is valid for some minutes and could return with it.
+pub async fn guard(st: AppState) {
+    if st.cfg.livekit.is_none() {
+        return;
+    }
+    let mut tick = tokio::time::interval(std::time::Duration::from_secs(20));
+    loop {
+        tick.tick().await;
+        if let Err(e) = put_out_strangers(&st).await {
+            tracing::warn!("checking calls: {e:?}");
+        }
+    }
+}
+
+async fn put_out_strangers(st: &AppState) -> AppResult<()> {
+    let active = room_service(st, "ListRooms", json!({ "names": [] }), None).await?;
+    for room in active["rooms"].as_array().into_iter().flatten() {
+        let name = room["name"].as_str().unwrap_or_default();
+        // The media server may have rooms of other applications.
+        let Ok(channel) = name.parse::<Uuid>() else {
+            continue;
+        };
+        let known: bool =
+            sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM channels WHERE id = $1)")
+                .bind(channel)
+                .fetch_one(&st.db)
+                .await?;
+        if !known {
+            continue;
+        }
+        // Asked first: whoever joins the channel meanwhile is then in the later answer.
+        let inside =
+            room_service(st, "ListParticipants", json!({ "room": name }), Some(name)).await?;
+        let members = st.channel_audience(channel).await?;
+        for person in inside["participants"].as_array().into_iter().flatten() {
+            let id = person["identity"].as_str().and_then(|i| i.parse().ok());
+            if id.is_some_and(|id| !members.contains(&id)) {
+                let body = json!({ "room": name, "identity": id });
+                room_service(st, "RemoveParticipant", body, Some(name)).await?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Drops people whose app vanished without leaving.

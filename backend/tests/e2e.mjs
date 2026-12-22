@@ -75,6 +75,7 @@ const mailTo = (email) => until(() => {
 const requests = []; // { path, headers, body }
 let googleIdentity;
 let hookReply = {};
+let stranger; // someone in a call of a channel they are not in
 let claude = []; // replies to come: text, or an object merged into the response
 const asked = []; // requests to Claude
 const web = createServer((req, res) => {
@@ -108,7 +109,10 @@ const web = createServer((req, res) => {
       });
     }
     else if (path === '/bot') json(hookReply);
-    else if (path.endsWith('/ListRooms')) json({ rooms: JSON.parse(body).names.map((name) => ({ name })) });
+    else if (path.endsWith('/ListRooms')) json({
+      rooms: JSON.parse(body).names.concat('other-app', stranger?.room ?? []).map((name) => ({ name })),
+    });
+    else if (path.endsWith('/ListParticipants')) json({ participants: [{ identity: stranger.id }, { identity: 'recorder' }] });
     else if (path.endsWith('/RemoveParticipant')) json({});
     else json({}, 404);
   });
@@ -259,6 +263,27 @@ test('an unauthenticated socket is closed', async () => {
   assert.deepEqual(c.events, []);
 });
 
+test('one member at a time is announced, and renaming floods are limited', async () => {
+  const [own, mem] = [await person('Own3'), await person('Mem3')];
+  const w = await own.api('POST', '/workspaces', { name: 'News' });
+  const live = connect(own.token);
+  await live.next((e) => e.type === 'ping');
+  await mem.api('POST', '/workspaces/join', { invite_code: w.invite_code });
+  const heard = async () => (await live.next((e) => e.type === 'member_changed')).member;
+  const joined = await heard();
+  assert.deepEqual([joined.id, joined.role, joined.display_name], [mem.id, 'member', 'Mem3']);
+  await own.api('PATCH', `/workspaces/${w.id}/members/${mem.id}`, { role: 'owner' }, 204);
+  assert.deepEqual([(await heard()).role, (await heard()).role], ['owner', 'admin']);
+  live.ws.close();
+  const rename = () => fetch(`${BASE}/api/me`, {
+    method: 'PATCH',
+    headers: { authorization: `Bearer ${mem.token}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ display_name: 'x', status_emoji: '', status_text: '' }),
+  });
+  const statuses = await Promise.all([...Array(280)].map(async () => (await rename()).status));
+  assert.ok(statuses.includes(429));
+});
+
 test('private channels and DMs stay private', async () => {
   const secret = await ann.api('POST', `/workspaces/${ws.id}/channels`, { name: 'Top Secret', private: true });
   assert.equal(secret.name, 'top-secret');
@@ -372,7 +397,10 @@ test('google sign-in', async () => {
   // An unverified squatter loses the account to the address's real owner.
   const email = `squat-${run}@example.com`;
   await call(null, 'POST', '/auth/register', { email, password: 'password123', display_name: 'S' });
+  const sql = (q) => execFileSync('psql', [process.env.DATABASE_URL, '-qAtc', q]).toString().trim();
+  sql(`INSERT INTO device_tokens (token, user_id) SELECT 'squatter', id FROM users WHERE email = '${email}'`);
   await call(null, 'POST', '/auth/google/finish', await signIn({ email }));
+  assert.equal(sql(`SELECT count(*) FROM device_tokens WHERE token = 'squatter'`), '0');
   await call(null, 'POST', '/auth/login', { email, password: 'password123' }, 401);
 });
 
@@ -728,6 +756,11 @@ test('calls', async () => {
   await ann.api('DELETE', `/channels/${general.id}/call`, undefined, 204);
   assert.deepEqual((await live.next((x) => x.type === 'call_changed')).user_ids, []);
   live.ws.close();
+
+  stranger = { room: general.id, id: eve.id };
+  await until(() => requests.find((r) => r.path.endsWith('/RemoveParticipant') && r.body.includes(eve.id)),
+    'a stranger to be put out', 250);
+  stranger = undefined;
 });
 
 test('polls', async () => {
@@ -869,24 +902,25 @@ test('AI is opt-in, sees only what the person may, and is metered', async () => 
 });
 
 test('the owner exports a workspace once per ticket', async () => {
-  const own = await ann.api('POST', '/workspaces', { name: 'Export' });
-  await bob.api('POST', '/workspaces/join', { invite_code: own.invite_code });
-  await bob.api('POST', `/workspaces/${own.id}/export`, undefined, 403);
-  const [c] = await ann.api('GET', `/workspaces/${own.id}/channels`);
+  const own = await person('Export');
+  const w = await own.api('POST', '/workspaces', { name: 'Export' });
+  await bob.api('POST', '/workspaces/join', { invite_code: w.invite_code });
+  await bob.api('POST', `/workspaces/${w.id}/export`, undefined, 403);
+  const [c] = await own.api('GET', `/workspaces/${w.id}/channels`);
   const form = new FormData();
   form.append('file', new Blob(['file contents']), '../보고서?.txt');
-  const file = await ann.api('POST', '/files', form);
-  const m = await ann.api('POST', `/channels/${c.id}/messages`, { body: '내보낼 글', file_ids: [file.id] });
-  await ann.api('POST', `/channels/${c.id}/messages`, { body: '답글', parent_id: m.id });
-  const dm = await ann.api('POST', `/workspaces/${own.id}/dms`, { user_ids: [bob.id] });
-  await ann.api('POST', `/channels/${dm.id}/messages`, { body: 'dm-only' });
-  const hidden = await bob.api('POST', `/workspaces/${own.id}/channels`, { name: 'bobs', private: true });
+  const file = await own.api('POST', '/files', form);
+  const m = await own.api('POST', `/channels/${c.id}/messages`, { body: '내보낼 글', file_ids: [file.id] });
+  await own.api('POST', `/channels/${c.id}/messages`, { body: '답글', parent_id: m.id });
+  const dm = await own.api('POST', `/workspaces/${w.id}/dms`, { user_ids: [bob.id] });
+  await own.api('POST', `/channels/${dm.id}/messages`, { body: 'dm-only' });
+  const hidden = await bob.api('POST', `/workspaces/${w.id}/channels`, { name: 'bobs', private: true });
   await bob.api('POST', `/channels/${hidden.id}/messages`, { body: 'bob-only' });
   for (const title of ['공지', '공지']) {
-    const d = await ann.api('POST', `/channels/${c.id}/docs`, { title });
-    await ann.api('PUT', `/docs/${d.id}`, { base: '', body: '문서 내용' });
+    const d = await own.api('POST', `/channels/${c.id}/docs`, { title });
+    await own.api('PUT', `/docs/${d.id}`, { base: '', body: '문서 내용' });
   }
-  const { path } = await ann.api('POST', `/workspaces/${own.id}/export`);
+  const { path } = await own.api('POST', `/workspaces/${w.id}/export`);
   const res = await fetch(BASE + path);
   assert.equal(res.headers.get('content-type'), 'application/zip');
   const zip = `/tmp/export-${run}.zip`;
@@ -927,7 +961,8 @@ test('deleting an account erases the person and keeps the conversation', async (
   const live = connect(ann.token);
   await live.next((e) => e.type === 'ready');
   await gone.api('POST', '/me/delete', { confirmation: 'password123' }, 204);
-  await live.next((e) => e.type === 'members_changed');
+  const event = await live.next((e) => e.type === 'member_changed');
+  assert.deepEqual([event.member.id, event.member.role, event.member.email], [gone.id, 'former', '']);
   live.ws.close();
 
   await gone.api('GET', '/me', undefined, 401);

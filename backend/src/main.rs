@@ -60,6 +60,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(live::listen(state.clone(), listener));
     tokio::spawn(live::announce_presence(state.clone()));
     tokio::spawn(jobs::run(state.clone()));
+    tokio::spawn(routes::calls::guard(state.clone()));
 
     // Auth uses a bearer header, never cookies, so a permissive CORS policy is safe.
     let app = routes::router()

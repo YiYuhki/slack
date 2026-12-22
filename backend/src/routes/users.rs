@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{calls, files, required, workspaces};
+use super::{calls, files, messages::limit_writes, required, workspaces};
 use crate::{
     auth::{self, throttle, AuthUser, Claims, ClientIp},
     error::{bad, AppError, AppResult},
@@ -221,6 +221,11 @@ async fn set_password(st: &AppState, user: Uuid, password: String) -> AppResult<
     .bind(hash)
     .execute(&st.db)
     .await?;
+    forget_devices(st, user).await
+}
+
+/// Ends what a revoked session would go on receiving: pushes and live events.
+async fn forget_devices(st: &AppState, user: Uuid) -> AppResult<()> {
     sqlx::query("DELETE FROM device_tokens WHERE user_id = $1")
         .bind(user)
         .execute(&st.db)
@@ -516,7 +521,7 @@ async fn google_user(st: &AppState, email: &str, name: Option<&str>) -> AppResul
             .bind(id)
             .execute(&st.db)
             .await?;
-            st.revoke_sockets(id).await?;
+            forget_devices(st, id).await?;
             Ok(id)
         }
         None => {
@@ -578,6 +583,7 @@ pub async fn update_me(
     AuthUser(user): AuthUser,
     Json(req): Json<UpdateMe>,
 ) -> AppResult<Json<Me>> {
+    limit_writes(&st, user).await?;
     let name = required(&req.display_name, 80, "이름")?;
     if req.status_text.chars().count() > 100 || req.status_emoji.chars().count() > 16 {
         return Err(bad("상태 메시지가 너무 깁니다"));
@@ -615,6 +621,7 @@ pub async fn set_avatar(
     AuthUser(user): AuthUser,
     Json(req): Json<SetAvatar>,
 ) -> AppResult<Json<Me>> {
+    limit_writes(&st, user).await?;
     if let Some(file) = req.file_id {
         super::files::require_own_image(&st, file, user).await?;
     }
@@ -804,8 +811,7 @@ pub async fn delete_account(
     calls::kick(&st, user, channels);
     st.revoke_sockets(user).await?;
     for ws in left {
-        st.emit_workspace(ws, json!({ "type": "members_changed" }))
-            .await?;
+        workspaces::emit_member(&st, ws, user).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }

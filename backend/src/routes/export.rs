@@ -119,7 +119,7 @@ async fn write(st: &AppState, ws: Uuid, user: Uuid, out: DuplexStream) -> anyhow
     let about = json!({
         "name": name,
         "exported_at": Utc::now(),
-        "members": workspaces::load_members(st, ws).await?,
+        "members": workspaces::load_members(st, ws, None).await?,
     });
     zip.write_entry_whole(
         entry("workspace.json".into()),

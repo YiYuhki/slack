@@ -23,12 +23,17 @@ use sqlx::postgres::PgListener;
 use tokio::sync::mpsc::{channel, Receiver, Sender};
 use uuid::Uuid;
 
-use crate::{auth, error::AppResult, AppState};
+use crate::{
+    auth,
+    error::{AppError, AppResult},
+    AppState,
+};
 
 /// A client that falls this many events behind is disconnected; it refetches on reconnect.
 const QUEUE: usize = 256;
 /// Tells a user's sockets to close because their sign-ins were revoked.
 const REVOKED: &str = r#"{"type":"session_revoked"}"#;
+const PING: &str = r#"{"type":"ping"}"#;
 
 type Conns = HashMap<Uuid, HashMap<u64, Sender<Utf8Bytes>>>;
 
@@ -327,7 +332,7 @@ async fn run(state: AppState, mut socket: WebSocket) {
 
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
-    let mut idle = 0;
+    let (mut idle, mut pings) = (0, 0u32);
     let mut typed: Option<Instant> = None;
     let ready = Message::Text(json!({ "type": "ready" }).to_string().into());
     let mut alive = sink.send(ready).await.is_ok();
@@ -339,7 +344,19 @@ async fn run(state: AppState, mut socket: WebSocket) {
             },
             _ = ping.tick() => {
                 idle += 1;
-                alive = idle <= 3 && sink.send(Message::Ping(Default::default())).await.is_ok();
+                pings += 1;
+                // Every five minutes, in case the session expired or was signed out.
+                let ended = pings % 12 == 0
+                    && matches!(
+                        auth::verify_token(&state, &token).await,
+                        Err(AppError::Unauthorized(_))
+                    );
+                // The frame makes the other side answer. The text is for the app, which in a
+                // browser cannot see frames: silence tells it that the connection is dead.
+                alive = !ended
+                    && idle <= 3
+                    && sink.send(Message::Ping(Default::default())).await.is_ok()
+                    && sink.send(Message::Text(PING.into())).await.is_ok();
             }
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {

@@ -8,7 +8,11 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{channel_access, messages::check_body, require_member, require_workspace};
+use super::{
+    channel_access,
+    messages::{check_body, limit_writes},
+    require_member, require_workspace,
+};
 use crate::{
     auth::AuthUser,
     error::{bad, AppError, AppResult},
@@ -45,6 +49,7 @@ pub async fn schedule(
     Path(channel): Path<Uuid>,
     Json(req): Json<NewScheduled>,
 ) -> AppResult<Json<Scheduled>> {
+    limit_writes(&st, user).await?;
     require_member(&st.db, channel, user).await?;
     check_time(req.send_at)?;
     let body = check_body(&req.body)?;
@@ -156,6 +161,7 @@ pub async fn remind(
     Path(ws): Path<Uuid>,
     Json(req): Json<NewReminder>,
 ) -> AppResult<Json<Reminder>> {
+    limit_writes(&st, user).await?;
     require_workspace(&st.db, ws, user).await?;
     check_time(req.remind_at)?;
     let body = super::required(&req.body, 500, "내용")?;

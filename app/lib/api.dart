@@ -196,7 +196,12 @@ class FileCache {
 
 /// A websocket that reconnects with backoff until [close] is called.
 class Realtime {
-  Realtime({required this.token, required this.onEvent, required this.onStatus}) {
+  Realtime({
+    required this.token,
+    required this.onEvent,
+    required this.onStatus,
+    this.silence = const Duration(seconds: 70),
+  }) {
     _connect();
   }
 
@@ -204,35 +209,63 @@ class Realtime {
   final void Function(Json event) onEvent;
   final void Function(bool connected) onStatus;
 
+  /// The server says something every 25 seconds. After this long without a word the connection
+  /// is dead, which nothing else reports when a network just disappears.
+  final Duration silence;
+
   WebSocketChannel? _socket;
-  Timer? _retry;
+  Timer? _retry, _watchdog;
   int _attempts = 0;
   bool _closed = false;
 
-  Future<void> _connect() async {
+  void _connect() {
     final uri = Uri.parse('${apiBase.replaceFirst('http', 'ws')}/ws');
     final socket = _socket = WebSocketChannel.connect(uri);
-    try {
-      await socket.ready;
-      socket.sink.add(jsonEncode({'type': 'auth', 'token': token}));
-      await for (final data in socket.stream) {
-        if (_closed) break;
-        final event = jsonDecode(data as String) as Json;
-        if (event['type'] == 'ready') {
-          _attempts = 0;
-          onStatus(true);
-        } else {
-          onEvent(event);
-        }
-      }
-    } catch (e) {
-      debugPrint('realtime: $e');
+    var over = false;
+    void end([Object? error]) {
+      if (over || _closed) return;
+      over = true;
+      if (error != null) debugPrint('realtime: $error');
+      _watchdog?.cancel();
+      socket.sink.close().ignore();
+      onStatus(false);
+      // Spread out, so that a restarted server is not met by everyone at once.
+      final wait = (1000 << (_attempts++).clamp(0, 5)) * (.5 + Random().nextDouble());
+      _retry = Timer(Duration(milliseconds: wait.round()), _connect);
     }
-    if (_closed) return;
-    onStatus(false);
-    // Spread out, so that a restarted server is not met by everyone at once.
-    final wait = (1000 << (_attempts++).clamp(0, 5)) * (.5 + Random().nextDouble());
-    _retry = Timer(Duration(milliseconds: wait.round()), _connect);
+
+    void heard() {
+      _watchdog?.cancel();
+      _watchdog = Timer(silence, end);
+    }
+
+    heard();
+    socket.ready.then((_) {
+      if (over || _closed) return;
+      socket.sink.add(jsonEncode({'type': 'auth', 'token': token}));
+    }, onError: end);
+    socket.stream.listen(
+      (data) {
+        if (over || _closed) return;
+        heard();
+        try {
+          final event = jsonDecode(data as String) as Json;
+          switch (event['type']) {
+            case 'ping':
+              break;
+            case 'ready':
+              _attempts = 0;
+              onStatus(true);
+            default:
+              onEvent(event);
+          }
+        } catch (e) {
+          end(e);
+        }
+      },
+      onError: end,
+      onDone: end,
+    );
   }
 
   void send(Json event) => _socket?.sink.add(jsonEncode(event));
@@ -240,6 +273,7 @@ class Realtime {
   void close() {
     _closed = true;
     _retry?.cancel();
+    _watchdog?.cancel();
     _socket?.sink.close();
   }
 }

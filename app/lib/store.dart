@@ -390,6 +390,8 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   /// Refetches everything on screen; called on (re)connect since events may have been missed.
   Future<void> refresh() => attempt(() async {
     if (workspace == null) return;
+    await reloadWorkspaces(); // we may have been removed
+    if (workspace == null) return;
     _histories.removeWhere((id, _) => id != channelId);
     await Future.wait([reloadMembers(), reloadChannels(), reloadEmoji()]);
     if (channelId case final id?) {
@@ -981,8 +983,10 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       case 'profile_changed':
         final id = e['user']['id'] as String;
         if (members[id] case final m?) members[id] = m.withProfile(e['user']);
-      case 'members_changed':
-        attempt(reloadMembers);
+      case 'member_changed':
+        if (e['workspace_id'] != workspace?.id) return;
+        final m = Member.fromJson(e['member']);
+        members[m.id] = m;
       case 'doc_changed':
         docChanges.add(e['doc_id']);
         return;
@@ -1024,10 +1028,12 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     }
     if (_watching(c.id)) {
       _readSoon(c.id);
-      return;
+      // A reply in a thread that is not open is out of sight.
+      if (m.inChannel || m.parentId == threadId) return;
+    } else {
+      if (m.inChannel) c.unread++;
+      if (mentionsMe) c.mentions++;
     }
-    if (m.inChannel) c.unread++;
-    if (mentionsMe) c.mentions++;
     if (notify) {
       final where = c.isDm ? '' : ' (#${c.name})';
       final text = m.body.isEmpty ? '파일을 보냈습니다' : plain(m);
