@@ -112,6 +112,74 @@ pub async fn leave(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Disconnects someone who may no longer be in these channels. Their app would hang up by
+/// itself, but the media server must not rely on that.
+pub fn kick(st: &AppState, user: Uuid, channels: Vec<Uuid>) {
+    if st.cfg.livekit.is_none() || channels.is_empty() {
+        return;
+    }
+    let st = st.clone();
+    tokio::spawn(async move {
+        if let Err(e) = try_kick(&st, user, channels).await {
+            tracing::warn!("removing from calls: {e:?}");
+        }
+    });
+}
+
+async fn try_kick(st: &AppState, user: Uuid, channels: Vec<Uuid>) -> AppResult<()> {
+    let left: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM call_participants WHERE user_id = $1 AND channel_id = ANY($2)
+         RETURNING channel_id",
+    )
+    .bind(user)
+    .bind(&channels)
+    .fetch_all(&st.db)
+    .await?;
+    for channel in left {
+        changed(st, channel, None).await?;
+    }
+    let active = room_service(st, "ListRooms", json!({ "names": channels }), None).await?;
+    for room in active["rooms"].as_array().into_iter().flatten() {
+        let name = room["name"].as_str().unwrap_or_default();
+        let body = json!({ "room": name, "identity": user });
+        // Fails when they are not in it, which is fine.
+        if let Err(e) = room_service(st, "RemoveParticipant", body, Some(name)).await {
+            tracing::debug!("not removed from {name}: {e:?}");
+        }
+    }
+    Ok(())
+}
+
+async fn room_service(
+    st: &AppState,
+    method: &str,
+    body: Value,
+    room: Option<&str>,
+) -> AppResult<Value> {
+    let lk = st.cfg.livekit.as_ref().ok_or(AppError::NotFound)?;
+    let now = chrono::Utc::now().timestamp();
+    let grant = match room {
+        Some(room) => json!({ "roomAdmin": true, "room": room }),
+        None => json!({ "roomList": true }),
+    };
+    let claims = json!({ "iss": lk.key, "nbf": now - 10, "exp": now + 60, "video": grant });
+    let key = EncodingKey::from_secret(lk.secret.as_bytes());
+    let token =
+        encode(&Header::default(), &claims, &key).map_err(|e| AppError::Internal(e.into()))?;
+    let host = lk.url.trim_end_matches('/');
+    let host = match host.strip_prefix("ws") {
+        Some(rest) => format!("http{rest}"),
+        None => host.to_owned(),
+    };
+    let url = format!("{host}/twirp/livekit.RoomService/{method}");
+    let send = async {
+        let req = st.cfg.http.post(url).bearer_auth(token).json(&body);
+        req.send().await?.error_for_status()?.json().await
+    };
+    send.await
+        .map_err(|e: reqwest::Error| AppError::Internal(e.into()))
+}
+
 /// Drops people whose app vanished without leaving.
 pub async fn expire(st: &AppState) -> AppResult<()> {
     let mut gone: Vec<Uuid> = sqlx::query_scalar(

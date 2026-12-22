@@ -257,9 +257,11 @@ class _Start extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     if (!complete) {
+      // Not a spinner: this exists, out of sight, for as long as the channel is open, and
+      // animating it would keep the processor busy all that time.
       return const Padding(
         padding: EdgeInsets.all(16),
-        child: Center(child: CircularProgressIndicator()),
+        child: Center(child: Text('이전 메시지를 불러오는 중…')),
       );
     }
     final title = context.read<Store>().titleOf(channel);

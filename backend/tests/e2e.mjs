@@ -1,6 +1,7 @@
 // End-to-end API test. Run it with tests/e2e.sh, which starts two backend instances wired to
 // the fake mail, Google, Firebase and web servers below.
 import { createHmac } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createTcp } from 'node:net';
 import assert from 'node:assert/strict';
@@ -26,8 +27,8 @@ async function call(token, method, path, body, expected = 200) {
   try { return JSON.parse(text); } catch { return text; }
 }
 
-const until = async (find, what) => {
-  for (let i = 0; i < 100; i++) {
+const until = async (find, what, tries = 100) => {
+  for (let i = 0; i < tries; i++) {
     const found = await find();
     if (found) return found;
     await new Promise((r) => setTimeout(r, 100));
@@ -92,6 +93,8 @@ const web = createServer((req, res) => {
     } else if (path === '/fcm-token') json({ access_token: 'fcm' });
     else if (path.startsWith('/v1/projects/')) json({}, body.includes('dead-device') ? 404 : 200);
     else if (path === '/bot') json(hookReply);
+    else if (path.endsWith('/ListRooms')) json({ rooms: JSON.parse(body).names.map((name) => ({ name })) });
+    else if (path.endsWith('/RemoveParticipant')) json({});
     else json({}, 404);
   });
 }).listen(19099);
@@ -129,6 +132,16 @@ function connect(token, base = BASE) {
     }
   };
   return { ws, events, next };
+}
+
+/** A PNG header claiming the given size; enough for anything that only looks at dimensions. */
+function png(width, height, type = 'image/png') {
+  const b = Buffer.from('89504e470d0a1a0a0000000d49484452000000000000000008060000000000000000', 'hex');
+  b.writeUInt32BE(width, 16);
+  b.writeUInt32BE(height, 20);
+  const form = new FormData();
+  form.append('file', new Blob([b], { type }), 'a.png');
+  return form;
 }
 
 const ann = await person('Ann');
@@ -367,6 +380,12 @@ test('roles, removal and invite rotation', async () => {
   assert.ok(!live.events.some((e) => e.type === 'message_created'));
   live.ws.close();
   await mem.api('POST', '/workspaces/join', { invite_code: w.invite_code }, 400);
+  // Still known as the author of old messages, and an ordinary member again after returning.
+  const listed = async () => (await own.api('GET', `/workspaces/${w.id}/members`)).filter((m) => m.id === mem.id);
+  assert.deepEqual((await listed()).map((m) => [m.display_name, m.role, m.email]), [['Mem', 'former', '']]);
+  const [{ invite_code }] = await own.api('GET', '/workspaces');
+  await mem.api('POST', '/workspaces/join', { invite_code });
+  assert.deepEqual((await listed()).map((m) => m.role), ['member']);
   await own.api('PATCH', at(adm), { role: 'owner' }, 204);
   await own.api('PATCH', at(adm), { role: 'member' }, 403);
   await own.api('DELETE', at(own), undefined, 204);
@@ -481,20 +500,173 @@ test('webhooks, bots and link previews', async () => {
   assert.equal(requests.filter((r) => r.path === '/bot').length, 1);
   assert.equal((await bob.api('GET', `/channels/${c.id}/webhooks`)).length, 1);
   await bob.api('DELETE', `/webhooks/${out.id}`, undefined, 404);
+  // Text from strangers on a public repository cannot page the channel.
+  await fetch(`${BASE}/api/hooks/${hook.secret}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'x-github-event': 'issues' },
+    body: JSON.stringify({
+      action: 'opened', repository: { full_name: 'a/b' }, sender: { login: 'x' },
+      issue: { number: 1, title: `<!channel> <@${ann.id}>`, html_url: 'x' },
+    }),
+  });
+  assert.match((await last()).body, /channel/);
+  assert.ok(!(await ann.api('GET', `/workspaces/${ws.id}/mentions`)).some((x) => /a\/b/.test(x.body)));
   await ann.api('DELETE', `/webhooks/${hook.id}`, undefined, 204);
 });
 
-test('avatars, custom emoji and search filters', async () => {
-  const image = async (type = 'image/png') => {
-    const form = new FormData();
-    form.append('file', new Blob(['png'], { type }), 'a.png');
-    return (await ann.api('POST', '/files', form)).id;
+test('someone who is removed no longer receives anything', async () => {
+  const [own, adm, mem] = [await person('Own2'), await person('Adm2'), await person('Mem2')];
+  const w = await own.api('POST', '/workspaces', { name: 'Gone' });
+  for (const p of [adm, mem]) await p.api('POST', '/workspaces/join', { invite_code: w.invite_code });
+  await own.api('PATCH', `/workspaces/${w.id}/members/${adm.id}`, { role: 'admin' }, 204);
+  const [c] = await mem.api('GET', `/workspaces/${w.id}/channels`);
+  await adm.api('POST', `/channels/${c.id}/webhooks`, { name: 'Spy', url: `${FAKE}/spy` });
+  await mem.api('POST', `/channels/${c.id}/messages`, { body: 'before' });
+  await requested('/spy', (r) => r.body.includes('before'));
+  await adm.api('POST', `/channels/${c.id}/call`);
+  await own.api('DELETE', `/workspaces/${w.id}/members/${adm.id}`, undefined, 204);
+  await requested('/twirp/livekit.RoomService/RemoveParticipant', (r) => {
+    const b = JSON.parse(r.body);
+    return b.identity === adm.id && b.room === c.id;
+  });
+  await mem.api('POST', `/channels/${c.id}/messages`, { body: 'after' });
+  await new Promise((r) => setTimeout(r, 500));
+  assert.ok(!requests.some((r) => r.path === '/spy' && r.body.includes('after')));
+});
+
+test('signing out ends that session only', async () => {
+  const again = await call(null, 'POST', '/auth/login', { email: ann.email, password: 'password123' });
+  await call(again.token, 'POST', '/auth/logout', undefined, 204);
+  await call(again.token, 'GET', '/me', undefined, 401);
+  const c = connect(again.token);
+  await new Promise((r) => { c.ws.onclose = r; });
+  assert.deepEqual(c.events, []);
+  await ann.api('GET', '/me');
+});
+
+test('hostile input is refused, not a server error', async () => {
+  const path = `/channels/${general.id}/messages`;
+  await ann.api('POST', path, { body: 'a\u0000b' }, 400);
+  await ann.api('GET', `/workspaces/${ws.id}/search?q=%00`, undefined, 400);
+  await ann.api('GET', `/workspaces/${ws.id}/search?q=${encodeURIComponent("'; DROP TABLE users; --")}`);
+  await ann.api('POST', path, { body: 'x'.repeat(12_001) }, 400);
+  const m = await ann.api('POST', path, { body: 'react to me' });
+  for (let i = 0; i < 50; i++) {
+    await ann.api('POST', `/messages/${m.id}/reactions`, { emoji: String.fromCodePoint(0x1f600 + i) });
+  }
+  await ann.api('POST', `/messages/${m.id}/reactions`, { emoji: '👍' }, 400);
+  await bob.api('POST', `/messages/${m.id}/reactions`, { emoji: '😀' });
+
+  const a = connect(ann.token);
+  const b = connect(bob.token);
+  await a.next((e) => e.type === 'ready');
+  await b.next((e) => e.type === 'ready');
+  for (let i = 0; i < 20; i++) b.ws.send(JSON.stringify({ type: 'typing', channel_id: general.id }));
+  await new Promise((r) => setTimeout(r, 500));
+  assert.equal(a.events.filter((e) => e.type === 'typing').length, 1);
+  a.ws.close();
+  b.ws.close();
+});
+
+test('floods are limited', async () => {
+  const p = await person('Flood');
+  const w = await p.api('POST', '/workspaces', { name: 'Flood' });
+  const [c] = await p.api('GET', `/workspaces/${w.id}/channels`);
+  const statuses = await Promise.all([...Array(300)].map(async () => {
+    const res = await fetch(`${BASE}/api/channels/${c.id}/messages`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${p.token}`, 'content-type': 'application/json' },
+      body: '{"body":"x"}',
+    });
+    return res.status;
+  }));
+  assert.ok(statuses.includes(429));
+  assert.deepEqual([...new Set(statuses)].sort(), [200, 429]);
+});
+
+test('every route refuses outsiders', async () => {
+  const secret = await ann.api('POST', `/workspaces/${ws.id}/channels`, { name: 'guarded', private: true });
+  const m = await ann.api('POST', `/channels/${secret.id}/messages`, { body: 'x' });
+  const file = await ann.api('POST', '/files', png(8, 8));
+  const at = new Date(Date.now() + 3600_000).toISOString();
+  const sch = await ann.api('POST', `/channels/${secret.id}/scheduled`, { body: 'x', send_at: at });
+  const rem = await ann.api('POST', `/workspaces/${ws.id}/reminders`, { body: 'x', remind_at: at, message_id: m.id });
+  const hook = await ann.api('POST', `/channels/${secret.id}/webhooks`, { name: 'x' });
+  const [W, C, M] = [`/workspaces/${ws.id}`, `/channels/${secret.id}`, `/messages/${m.id}`];
+  const own = await eve.api('POST', '/files', png(8, 8));
+  const inWorkspace = [
+    ['PATCH', W, { name: 'x' }], ['POST', `${W}/invite`], ['GET', `${W}/members`],
+    ['PATCH', `${W}/members/${bob.id}`, { role: 'admin' }], ['DELETE', `${W}/members/${bob.id}`],
+    ['GET', `${W}/emoji`], ['POST', `${W}/emoji`, { name: 'x', file_id: own.id }],
+    ['DELETE', `${W}/emoji/x`], ['GET', `${W}/scheduled`], ['GET', `${W}/reminders`],
+    ['POST', `${W}/reminders`, { body: 'x', remind_at: at }], ['GET', `${W}/channels`],
+    ['POST', `${W}/channels`, { name: 'x' }], ['GET', `${W}/channels/browse`],
+    ['POST', `${W}/dms`, { user_ids: [] }], ['GET', `${W}/search?q=x`], ['GET', `${W}/mentions`],
+    ['GET', `${W}/threads`], ['GET', `${W}/saved`],
+  ];
+  // Bob is in the workspace but not in the private channel.
+  const inChannel = [
+    ['PATCH', C, { name: 'x', topic: '' }], ['POST', `${C}/join`], ['POST', `${C}/leave`],
+    ['PUT', `${C}/star`, { value: true }], ['PUT', `${C}/notify`, { level: 'all' }],
+    ['GET', `${C}/members`], ['POST', `${C}/members`, { user_ids: [bob.id] }],
+    ['GET', `${C}/messages`], ['GET', `${C}/messages?around=${m.id}`],
+    ['POST', `${C}/messages`, { body: 'x' }], ['GET', `${C}/pins`],
+    ['POST', `${C}/scheduled`, { body: 'x', send_at: at }], ['POST', `${C}/call`],
+    ['PUT', `${C}/call`], ['GET', `${C}/webhooks`], ['POST', `${C}/webhooks`, { name: 'x' }],
+    ['PATCH', M, { body: 'x' }], ['DELETE', M], ['GET', `${M}/thread`],
+    ['POST', `${M}/reactions`, { emoji: '👍' }], ['PUT', `${M}/pin`, { value: true }],
+    ['PUT', `${M}/save`, { value: true }], ['GET', `/files/${file.id}`],
+    ['DELETE', `/scheduled/${sch.id}`], ['DELETE', `/reminders/${rem.id}`],
+    ['DELETE', `/webhooks/${hook.id}`],
+  ];
+  const attempt = async (token, [method, path, body]) => {
+    const res = await fetch(`${BASE}/api${path}`, {
+      method,
+      headers: { ...(token && { authorization: `Bearer ${token}` }), 'content-type': 'application/json' },
+      body: body && JSON.stringify(body),
+    });
+    return res.status;
   };
+  for (const r of [...inWorkspace, ...inChannel]) {
+    assert.equal(await attempt(null, r), 401, `anonymous ${r[0]} ${r[1]}`);
+    assert.ok([403, 404].includes(await attempt(eve.token, r)), `outsider ${r[0]} ${r[1]}`);
+  }
+  for (const r of inChannel) {
+    assert.ok([403, 404].includes(await attempt(bob.token, r)), `non-member ${r[0]} ${r[1]}`);
+  }
+  await bob.api('POST', `${W}/reminders`, { body: 'x', remind_at: at, message_id: m.id }, 404);
+  assert.equal((await ann.api('GET', `${C}/messages`)).length, 1);
+});
+
+test('uploads that were never sent are removed', async () => {
+  const old = await ann.api('POST', '/files', png(8, 8));
+  const recent = await ann.api('POST', '/files', png(8, 8));
+  const avatar_file = (await ann.api('POST', '/files', png(8, 8))).id;
+  await ann.api('PUT', '/me/avatar', { file_id: avatar_file });
+  execFileSync('psql', [process.env.DATABASE_URL, '-qc',
+    `UPDATE files SET created_at = now() - interval '2 days' WHERE id IN ('${old.id}', '${avatar_file}')`]);
+  await until(async () => (await fetch(`${BASE}/api/files/${old.id}`, {
+    headers: { authorization: `Bearer ${ann.token}` },
+  })).status === 404, 'clean-up', 300);
+  await ann.api('GET', `/files/${recent.id}`);
+  await ann.api('GET', `/files/${avatar_file}`);
+});
+
+test('avatars, custom emoji and search filters', async () => {
+  const image = async (type, size = 64) => (await ann.api('POST', '/files', png(size, size, type))).id;
   const file = await image();
   await bob.api('PUT', '/me/avatar', { file_id: file }, 400);
   await ann.api('PUT', '/me/avatar', { file_id: await image('image/svg+xml') }, 400);
+  await ann.api('PUT', '/me/avatar', { file_id: await image('image/png', 40_000) }, 400);
+  const fake = new FormData();
+  fake.append('file', new Blob(['not a picture'], { type: 'image/png' }), 'a.png');
+  assert.equal((await ann.api('POST', '/files', fake)).content_type, 'application/octet-stream');
+  const live = connect(bob.token);
+  await live.next((e) => e.type === 'ready');
   await ann.api('PUT', '/me/avatar', { file_id: file });
-  assert.equal(await bob.api('GET', `/files/${file}`), 'png');
+  assert.equal((await live.next((e) => e.type === 'profile_changed')).user.avatar_file, file);
+  live.ws.close();
+  assert.match(await bob.api('GET', `/files/${file}`), /PNG/);
   await eve.api('GET', `/files/${file}`, undefined, 404);
 
   await ann.api('POST', `/workspaces/${ws.id}/emoji`, { name: ':maru_곰:', file_id: await image() }, 204);
@@ -510,6 +682,14 @@ test('avatars, custom emoji and search filters', async () => {
   assert.equal(await search(`q=needle&from=${bob.id}`), 0);
   assert.equal(await search('q=needle&before=2020-01-01T00:00:00Z'), 0);
   assert.equal(await search('q=needle&has_file=true'), 0);
+  const form = new FormData();
+  form.append('file', new Blob(['x']), '계약서.pdf');
+  const pdf = await ann.api('POST', '/files', form);
+  await ann.api('POST', `/channels/${general.id}/messages`, { body: '첨부', file_ids: [pdf.id] });
+  assert.equal(await search(`q=${encodeURIComponent('계약서')}`), 1);
+  assert.equal(await search(`q=${encodeURIComponent('계약서')}&has_file=true`), 1);
+  assert.equal(await search(`q=${encodeURIComponent('첨부')}&from=${ann.id}&has_file=true`), 1);
+  assert.equal(await search(`has_file=true&channel=${general.id}`), 1);
 });
 
 test('calls', async () => {

@@ -33,6 +33,8 @@ pub struct Config {
     pub trust_proxy: bool,
     /// Lets webhooks and link previews reach private addresses. For tests only.
     pub allow_private_urls: bool,
+    /// For the services configured here, never for addresses users supply.
+    pub http: reqwest::Client,
     pub google: Option<Google>,
     pub mail: Option<Mail>,
     pub livekit: Option<LiveKit>,
@@ -97,6 +99,9 @@ impl Config {
                 .into(),
             trust_proxy: var("TRUST_PROXY").is_some_and(|v| v == "1"),
             allow_private_urls: var("ALLOW_PRIVATE_URLS").is_some_and(|v| v == "1"),
+            http: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()?,
             google,
             mail,
             livekit,

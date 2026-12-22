@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::{
     error::AppResult,
     push,
-    routes::{calls, later::Reminder, messages},
+    routes::{calls, files, later::Reminder, messages},
     AppState,
 };
 
@@ -30,15 +30,17 @@ async fn once(st: &AppState, n: u32) -> AppResult<()> {
         st.heartbeat().await?;
         calls::expire(st).await?;
     }
-    if n.is_multiple_of(30) {
+    if n.is_multiple_of(10) {
         for sql in [
             "DELETE FROM live_events WHERE created_at < now() - interval '1 minute'",
             "DELETE FROM throttle WHERE at < now() - interval '1 hour'",
             "DELETE FROM auth_codes WHERE expires_at < now()",
             "DELETE FROM google_flows WHERE created_at < now() - interval '10 minutes'",
+            "DELETE FROM revoked_tokens WHERE expires_at < now()",
         ] {
             sqlx::query(sql).execute(&st.db).await?;
         }
+        files::remove_unused(st).await?;
     }
     Ok(())
 }

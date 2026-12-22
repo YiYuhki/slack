@@ -2,6 +2,7 @@ import 'dart:typed_data';
 
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../models.dart';
 import '../store.dart';
@@ -124,6 +125,17 @@ class PaneHeader extends StatelessWidget {
   }
 }
 
+/// Opens an address from a message, which may be malformed or have nothing to open it.
+Future<void> openLink(String address) async {
+  final uri = Uri.tryParse(address);
+  if (uri == null || !uri.isScheme('http') && !uri.isScheme('https')) return;
+  try {
+    await launchUrl(uri, mode: LaunchMode.externalApplication);
+  } catch (e) {
+    debugPrint('open $uri: $e');
+  }
+}
+
 IconData channelIcon(Channel c) => c.isPrivate ? Icons.lock_outline : Icons.tag;
 
 /// A small square image stored on the server.
@@ -150,6 +162,8 @@ class ServerImage extends StatelessWidget {
             width: size,
             height: size,
             fit: fit,
+            // Decoded no larger than needed (twice the size leaves room for cropping).
+            cacheHeight: (size * 2 * MediaQuery.devicePixelRatioOf(context)).round(),
             gaplessPlayback: true,
             errorBuilder: (_, _, _) => placeholder,
           ),

@@ -4,7 +4,9 @@ RUN git clone --depth 1 --branch 3.50.4 https://github.com/flutter/flutter /flut
 ENV PATH=/flutter/bin:$PATH
 WORKDIR /src
 COPY . .
-RUN flutter build web
+# Everything is served from here rather than from Google's CDN, and compressed only once.
+RUN flutter build web --no-web-resources-cdn \
+ && find build/web -type f \( -name '*.js' -o -name '*.wasm' -o -name '*.json' -o -name '*.otf' -o -name '*.ttf' \) -exec gzip -9k {} +
 
 FROM nginx:1-alpine
 COPY nginx.conf /etc/nginx/conf.d/default.conf

@@ -35,7 +35,8 @@ class Workspace {
 
 class Member {
   Member.fromJson(Json j)
-    : id = j['id'],
+    : _json = j,
+      id = j['id'],
       name = j['display_name'],
       email = j['email'],
       color = j['avatar_color'],
@@ -45,15 +46,21 @@ class Member {
       role = j['role'],
       online = j['online'];
 
+  final Json _json;
   final String id, name, email, statusEmoji, statusText;
   final int color;
   final String? avatarFile;
 
-  /// `owner`, `admin` or `member`.
+  /// `owner`, `admin`, `member`, or `former` for someone who left the workspace.
   final String role;
   bool online;
 
-  bool get isAdmin => role != 'member';
+  bool get isAdmin => role == 'owner' || role == 'admin';
+  bool get isFormer => role == 'former';
+
+  /// A new object, so that widgets comparing members notice.
+  Member withProfile(Json profile) =>
+      Member.fromJson({..._json, ...profile, 'online': online});
 }
 
 class Channel {

@@ -1,25 +1,29 @@
 use axum::{
+    body::Body,
     extract::{Multipart, Path, State},
-    http::header::{CONTENT_DISPOSITION, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
+    http::header::{CONTENT_DISPOSITION, CONTENT_LENGTH, CONTENT_TYPE, X_CONTENT_TYPE_OPTIONS},
     response::{IntoResponse, Response},
     Json,
 };
+use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
 use super::{channel_access, messages::FileInfo};
 use crate::{
-    auth::AuthUser,
+    auth::{throttle, AuthUser},
     error::{bad, AppError, AppResult},
     AppState,
 };
 
 pub const MAX_BYTES: usize = 25 * 1024 * 1024;
+const MAX_PIXELS: usize = 50_000_000;
 
 pub async fn upload(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     mut form: Multipart,
 ) -> AppResult<Json<FileInfo>> {
+    throttle(&st, &format!("upload:{user}"), 200, 60).await?;
     let field = form
         .next_field()
         .await
@@ -32,10 +36,7 @@ pub async fn upload(
         .filter(|c| !c.is_control())
         .take(200)
         .collect();
-    let content_type = field
-        .content_type()
-        .unwrap_or("application/octet-stream")
-        .to_owned();
+    let claimed = field.content_type().unwrap_or("").to_owned();
     let bytes = field
         .bytes()
         .await
@@ -43,6 +44,13 @@ pub async fn upload(
     if bytes.len() > MAX_BYTES {
         return Err(bad("파일은 25MB까지 올릴 수 있습니다"));
     }
+    // Clients preview what is called an image, so it must be one they can handle.
+    let trusted = !claimed.is_empty() && (!claimed.starts_with("image/") || is_viewable(&bytes));
+    let content_type = if trusted {
+        claimed
+    } else {
+        "application/octet-stream".into()
+    };
     let mut tx = st.db.begin().await?;
     let info: FileInfo = sqlx::query_as(
         "INSERT INTO files (uploader_id, filename, content_type, size) VALUES ($1, $2, $3, $4)
@@ -55,9 +63,45 @@ pub async fn upload(
     .fetch_one(&mut *tx)
     .await?;
     // Stored under the generated id, so the client-supplied name never touches the filesystem.
-    tokio::fs::write(st.cfg.upload_dir.join(info.id.to_string()), &bytes).await?;
+    let path = st.cfg.upload_dir.join(info.id.to_string());
+    if let Err(e) = tokio::fs::write(&path, &bytes).await {
+        let _ = tokio::fs::remove_file(&path).await; // half a file, e.g. on a full disk
+        return Err(e.into());
+    }
     tx.commit().await?;
     Ok(Json(info))
+}
+
+/// A small file can claim enormous dimensions, which would exhaust a viewer's memory.
+fn is_viewable(bytes: &[u8]) -> bool {
+    use imagesize::ImageType::{Gif, Jpeg, Png, Webp};
+    matches!(imagesize::image_type(bytes), Ok(Png | Jpeg | Gif | Webp))
+        && imagesize::blob_size(bytes).is_ok_and(|s| s.width.saturating_mul(s.height) <= MAX_PIXELS)
+}
+
+/// Deletes uploads that were never sent, and pictures that have been replaced.
+pub async fn remove_unused(st: &AppState) -> AppResult<()> {
+    let gone: Vec<Uuid> = sqlx::query_scalar(
+        "DELETE FROM files WHERE message_id IS NULL AND id IN (
+             SELECT id FROM files f
+             WHERE message_id IS NULL AND created_at < now() - interval '1 day'
+               AND NOT EXISTS (SELECT 1 FROM users WHERE avatar_file = f.id)
+               AND NOT EXISTS (SELECT 1 FROM custom_emoji WHERE file_id = f.id)
+             LIMIT 100)
+         RETURNING id",
+    )
+    .fetch_all(&st.db)
+    .await?;
+    for id in gone {
+        remove_from_disk(st, id).await;
+    }
+    Ok(())
+}
+
+pub async fn remove_from_disk(st: &AppState, id: Uuid) {
+    if let Err(e) = tokio::fs::remove_file(st.cfg.upload_dir.join(id.to_string())).await {
+        tracing::warn!("removing file {id}: {e}");
+    }
 }
 
 pub async fn download(
@@ -78,15 +122,17 @@ pub async fn download(
         None if is_shared_image(&st, id, user).await? => {}
         None => return Err(AppError::NotFound),
     }
-    let bytes = tokio::fs::read(st.cfg.upload_dir.join(id.to_string())).await?;
+    let file = tokio::fs::File::open(st.cfg.upload_dir.join(id.to_string())).await?;
+    let size = file.metadata().await?.len();
     // Uploads are untrusted: never let a browser render them inline or sniff a type.
     Ok((
         [
             (CONTENT_TYPE, content_type),
+            (CONTENT_LENGTH, size.to_string()),
             (CONTENT_DISPOSITION, "attachment".to_owned()),
             (X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         ],
-        bytes,
+        Body::from_stream(ReaderStream::with_capacity(file, 64 * 1024)),
     )
         .into_response())
 }

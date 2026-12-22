@@ -19,17 +19,22 @@ use crate::{
 
 const TOKEN_DAYS: i64 = 30;
 
+/// A signed-in session, also usable as an extractor.
 #[derive(Serialize, Deserialize)]
-struct Claims {
-    sub: Uuid,
-    exp: i64,
+pub struct Claims {
+    pub sub: Uuid,
+    pub exp: i64,
+    /// Identifies the session, so that signing out can revoke it.
+    pub jti: Uuid,
     /// Must match `users.token_version`.
-    #[serde(default)]
     ver: i32,
 }
 
 pub async fn create_token(st: &AppState, user: Uuid) -> AppResult<String> {
-    let ver = token_version(st, user).await?;
+    let ver: i32 = sqlx::query_scalar("SELECT token_version FROM users WHERE id = $1")
+        .bind(user)
+        .fetch_one(&st.db)
+        .await?;
     let exp = (chrono::Utc::now() + chrono::Duration::days(TOKEN_DAYS)).timestamp();
     let key = EncodingKey::from_secret(st.cfg.jwt_secret.as_bytes());
     encode(
@@ -37,6 +42,7 @@ pub async fn create_token(st: &AppState, user: Uuid) -> AppResult<String> {
         &Claims {
             sub: user,
             exp,
+            jti: Uuid::new_v4(),
             ver,
         },
         &key,
@@ -44,26 +50,22 @@ pub async fn create_token(st: &AppState, user: Uuid) -> AppResult<String> {
     .map_err(|e| AppError::Internal(e.into()))
 }
 
-async fn token_version(st: &AppState, user: Uuid) -> AppResult<i32> {
-    Ok(
-        sqlx::query_scalar("SELECT token_version FROM users WHERE id = $1")
-            .bind(user)
-            .fetch_one(&st.db)
-            .await?,
-    )
-}
-
-pub async fn verify_token(st: &AppState, token: &str) -> AppResult<Uuid> {
+pub async fn verify_token(st: &AppState, token: &str) -> AppResult<Claims> {
     let expired = || AppError::Unauthorized("다시 로그인해 주세요".into());
     let key = DecodingKey::from_secret(st.cfg.jwt_secret.as_bytes());
     let claims = decode::<Claims>(token, &key, &Validation::default())
         .map_err(|_| expired())?
         .claims;
-    match token_version(st, claims.sub).await {
-        Ok(ver) if ver == claims.ver => Ok(claims.sub),
-        Ok(_) | Err(AppError::NotFound) => Err(expired()),
-        Err(e) => Err(e),
-    }
+    let live: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE id = $1 AND token_version = $2)
+            AND NOT EXISTS (SELECT 1 FROM revoked_tokens WHERE id = $3)",
+    )
+    .bind(claims.sub)
+    .bind(claims.ver)
+    .bind(claims.jti)
+    .fetch_one(&st.db)
+    .await?;
+    live.then_some(claims).ok_or_else(expired)
 }
 
 /// Fails once `key` has been hit `max` times within the window. Records the attempt.
@@ -138,12 +140,21 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = AppError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
+        let claims = Claims::from_request_parts(parts, state).await?;
+        Ok(Self(claims.sub))
+    }
+}
+
+impl FromRequestParts<AppState> for Claims {
+    type Rejection = AppError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, AppError> {
         let token = parts
             .headers
             .get(AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| AppError::Unauthorized("로그인이 필요합니다".into()))?;
-        verify_token(state, token).await.map(Self)
+        verify_token(state, token).await
     }
 }

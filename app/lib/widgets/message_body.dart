@@ -1,7 +1,6 @@
 import 'package:flutter/gestures.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../format.dart';
 import '../store.dart';
@@ -61,9 +60,7 @@ class _MessageBodyState extends State<MessageBody> {
     final toMe = has(Style.mention) && (seg.userId == null || s.isMe(seg.userId!));
     TapGestureRecognizer? tap;
     if (has(Style.link)) {
-      tap = TapGestureRecognizer()
-        ..onTap = () =>
-            launchUrl(Uri.parse(seg.text), mode: LaunchMode.externalApplication);
+      tap = TapGestureRecognizer()..onTap = () => openLink(seg.text);
       _links.add(tap);
     }
     return TextSpan(

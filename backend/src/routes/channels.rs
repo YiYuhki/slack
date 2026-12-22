@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{channel_access, require_member, require_workspace, required};
+use super::{calls, channel_access, require_member, require_workspace, required};
 use crate::{
     auth::AuthUser,
     error::{bad, AppError, AppResult},
@@ -32,22 +32,33 @@ pub struct Channel {
     dm_user_ids: Vec<Uuid>,
 }
 
-/// `$1` workspace, `$2` user, `$3` optional single channel.
+/// `$1` workspace, `$2` user, `$3` optional single channel. Counting unread messages stops at
+/// 100, which clients show as "99+", so channels nobody reads do not slow the list down.
 const MY_CHANNELS: &str = "
-    SELECT c.id, c.kind, c.name, c.topic, c.is_default, cm.starred, cm.last_read_at, cm.notify,
+    WITH mine AS (
+        SELECT c.*, cm.starred, cm.last_read_at, cm.notify FROM channels c
+        JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
+        WHERE c.workspace_id = $1 AND ($3::uuid IS NULL OR c.id = $3)
+    ), mentioned AS (
+        SELECT c.id, count(*) AS n FROM mentions x
+        JOIN messages m ON m.id = x.message_id
+        JOIN mine c ON c.id = m.channel_id
+        WHERE x.user_id = $2 AND m.user_id <> $2 AND m.created_at > c.last_read_at
+          AND NOT m.deleted
+        GROUP BY c.id
+    )
+    SELECT c.id, c.kind, c.name, c.topic, c.is_default, c.starred, c.last_read_at, c.notify,
         ARRAY(SELECT user_id FROM call_participants p WHERE p.channel_id = c.id) AS call_user_ids,
-        (SELECT count(*) FROM messages m
-         WHERE m.channel_id = c.id AND (m.parent_id IS NULL OR m.broadcast)
-           AND m.created_at > cm.last_read_at AND m.user_id <> $2 AND NOT m.deleted) AS unread_count,
-        (SELECT count(*) FROM mentions n JOIN messages m ON m.id = n.message_id
-         WHERE n.user_id = $2 AND m.channel_id = c.id AND m.user_id <> $2
-           AND m.created_at > cm.last_read_at AND NOT m.deleted) AS mention_count,
+        (SELECT count(*) FROM (
+            SELECT 1 FROM messages m
+            WHERE m.channel_id = c.id AND (m.parent_id IS NULL OR m.broadcast)
+              AND m.created_at > c.last_read_at AND m.user_id <> $2 AND NOT m.deleted
+            LIMIT 100) unread) AS unread_count,
+        coalesce(x.n, 0) AS mention_count,
         CASE WHEN c.kind = 'dm'
             THEN ARRAY(SELECT user_id FROM channel_members WHERE channel_id = c.id ORDER BY user_id)
             ELSE '{}'::uuid[] END AS dm_user_ids
-    FROM channels c
-    JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = $2
-    WHERE c.workspace_id = $1 AND ($3::uuid IS NULL OR c.id = $3)
+    FROM mine c LEFT JOIN mentioned x ON x.id = c.id
     ORDER BY c.is_default DESC, CASE WHEN c.is_default THEN c.id END, c.name NULLS LAST, c.id";
 
 async fn load(st: &AppState, ws: Uuid, user: Uuid, channel: Uuid) -> AppResult<Json<Channel>> {
@@ -317,6 +328,7 @@ pub async fn leave(
         .await?;
     st.publish(&[user], json!({ "type": "channels_changed" }))
         .await?;
+    calls::kick(&st, user, vec![id]);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -326,11 +338,7 @@ pub async fn members(
     Path(id): Path<Uuid>,
 ) -> AppResult<Json<Vec<Uuid>>> {
     channel_access(&st.db, id, user).await?;
-    let ids = sqlx::query_scalar("SELECT user_id FROM channel_members WHERE channel_id = $1")
-        .bind(id)
-        .fetch_all(&st.db)
-        .await?;
-    Ok(Json(ids))
+    Ok(Json(st.channel_audience(id).await?))
 }
 
 pub async fn add_members(

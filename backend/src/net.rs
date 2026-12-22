@@ -1,19 +1,23 @@
 //! Outbound requests to addresses chosen by users: link previews and outgoing webhooks.
 //! They must not become a way into the private network, so only public IPs are reachable.
 use std::{
+    cell::RefCell,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{Arc, LazyLock},
     time::Duration,
 };
 
 use futures_util::StreamExt;
+use html5ever::tokenizer::{
+    states::RawKind, BufferQueue, TagKind, Token, TokenSink, TokenSinkResult, Tokenizer,
+    TokenizerOpts,
+};
 use regex::Regex;
 use reqwest::{
     dns::{Addrs, Name, Resolve, Resolving},
     redirect::Policy,
     Client,
 };
-use scraper::{Html, Selector};
 use serde::Serialize;
 use url::{Host, Url};
 
@@ -137,35 +141,92 @@ pub async fn preview(http: &Client, url: &Url, private_ok: bool) -> Option<Previ
         .ok()?
         .error_for_status()
         .ok()?;
-    let html = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|t| t.starts_with("text/html"));
-    if !html {
+    let kind = res.headers().get("content-type")?.to_str().ok()?.to_owned();
+    if !kind.starts_with("text/html") {
         return None;
     }
     let page = read_limited(res, MAX_PAGE).await?;
-    parse_preview(url, &String::from_utf8_lossy(&page))
+    parse_preview(url, &decode(&kind, &page))
+}
+
+/// Many Korean sites still serve EUC-KR, named in the header or in a `<meta>` near the top.
+fn decode(content_type: &str, page: &[u8]) -> String {
+    static CHARSET: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r#"(?i)charset\s*=\s*["']?([\w-]+)"#).unwrap());
+    let top = String::from_utf8_lossy(&page[..page.len().min(2048)]);
+    let encoding = [content_type, &top]
+        .iter()
+        .find_map(|t| encoding_rs::Encoding::for_label(CHARSET.captures(t)?[1].as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    encoding.decode(page).0.into_owned()
+}
+
+/// Picks out `<title>` and `<meta>`. Only tokenizes: building a tree from hostile markup
+/// (say, 100,000 nested tags) takes quadratic time.
+#[derive(Default)]
+struct Head {
+    in_title: RefCell<bool>,
+    title: RefCell<Option<String>>,
+    metas: RefCell<Vec<(String, String)>>,
+}
+
+impl TokenSink for Head {
+    type Handle = ();
+
+    fn process_token(&self, token: Token, _line: u64) -> TokenSinkResult<()> {
+        match token {
+            Token::CharacterTokens(text) if *self.in_title.borrow() => {
+                let mut title = self.title.borrow_mut();
+                title.get_or_insert_default().push_str(&text);
+            }
+            Token::TagToken(tag) => {
+                let start = tag.kind == TagKind::StartTag;
+                *self.in_title.borrow_mut() =
+                    start && &*tag.name == "title" && self.title.borrow().is_none();
+                match &*tag.name {
+                    "title" if start => return TokenSinkResult::RawData(RawKind::Rcdata),
+                    "script" | "style" if start => {
+                        return TokenSinkResult::RawData(RawKind::Rawtext)
+                    }
+                    "meta" => {
+                        let attr = |n: &str| {
+                            let a = tag.attrs.iter().find(|a| &*a.name.local == n)?;
+                            Some(a.value.to_string())
+                        };
+                        if let (Some(key), Some(value)) =
+                            (attr("property").or_else(|| attr("name")), attr("content"))
+                        {
+                            if !value.trim().is_empty() {
+                                self.metas.borrow_mut().push((key, value));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        TokenSinkResult::Continue
+    }
 }
 
 fn parse_preview(url: &Url, page: &str) -> Option<Preview> {
-    let doc = Html::parse_document(page);
+    let input = BufferQueue::default();
+    input.push_back(page.into());
+    let tokenizer = Tokenizer::new(Head::default(), TokenizerOpts::default());
+    // Pauses at </script>, which this sink does not care about.
+    while !input.is_empty() {
+        let _ = tokenizer.feed(&input);
+    }
+    tokenizer.end();
+    let head = tokenizer.sink;
+    let metas = head.metas.into_inner();
+    let meta = |key: &str| metas.iter().find(|(k, _)| k == key).map(|(_, v)| v.clone());
     let clip = |s: &str, n: usize| {
         let s = s.split_whitespace().collect::<Vec<_>>().join(" ");
         s.chars().take(n).collect::<String>()
     };
-    let meta = |key: &str| {
-        let q = format!(r#"meta[property="{key}"], meta[name="{key}"]"#);
-        let sel = Selector::parse(&q).ok()?;
-        let v = doc.select(&sel).next()?.value().attr("content")?;
-        (!v.trim().is_empty()).then(|| v.to_owned())
-    };
-    let title = meta("og:title").or_else(|| {
-        let sel = Selector::parse("title").ok()?;
-        Some(doc.select(&sel).next()?.text().collect())
-    })?;
-    let title = clip(&title, 200);
+    let title = clip(&meta("og:title").or_else(|| head.title.into_inner())?, 200);
     if title.is_empty() {
         return None;
     }
@@ -216,6 +277,41 @@ mod tests {
             ("제목", "d", "a.kr")
         );
         assert!(parse_preview(&url, "<p>no title</p>").is_none());
+        let p = parse_preview(
+            &url,
+            "<script>'<title>no</title>'</script><title>A &amp; B</title><svg><title>x</title>",
+        );
+        assert_eq!(p.unwrap().title, "A & B");
+    }
+
+    #[test]
+    fn hostile_markup_is_cheap() {
+        let url = Url::parse("https://a.kr/x").unwrap();
+        let start = std::time::Instant::now();
+        for tag in [
+            "<div>",
+            "<b>",
+            "<a><div>",
+            "<meta a=\"",
+            "<title>",
+            "<script>",
+            "<!--",
+        ] {
+            parse_preview(&url, &tag.repeat(MAX_PAGE / tag.len()));
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn decodes_korean_charsets() {
+        let (page, ..) = encoding_rs::EUC_KR.encode("<meta charset=euc-kr><title>한글</title>");
+        assert!(decode("text/html", &page).contains("한글"));
+        assert!(decode("text/html; charset=EUC-KR", &page).contains("한글"));
+        assert!(decode("text/html", "한글".as_bytes()).contains("한글"));
     }
 
     #[test]

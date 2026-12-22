@@ -36,6 +36,10 @@ impl From<sqlx::Error> for AppError {
             sqlx::Error::Database(d) if d.is_unique_violation() => {
                 Self::Conflict("이미 존재합니다".into())
             }
+            // PostgreSQL cannot store NUL characters.
+            sqlx::Error::Database(d) if d.code().is_some_and(|c| c == "22021") => {
+                bad("사용할 수 없는 문자가 있습니다")
+            }
             _ => Self::Internal(e.into()),
         }
     }

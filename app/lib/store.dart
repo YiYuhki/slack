@@ -77,6 +77,8 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Me? me;
   List<Workspace> workspaces = [];
   Workspace? workspace;
+
+  /// Includes people who left, for the names on their messages; [people] does not.
   Map<String, Member> members = {};
   List<Channel> channels = [];
   Set<String> savedIds = {};
@@ -97,7 +99,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
 
   final Map<String, History> _histories = {};
   final Map<String, String> drafts = {};
-  final Map<String, Future<Uint8List>> _files = {};
+  late final _files = FileCache(api.download);
 
   /// "channel|thread" -> user -> expiry timer.
   final Map<String, Map<String, Timer>> _typing = {};
@@ -199,8 +201,10 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   Future<void> logout() async {
+    _flushRead();
     await call.leave();
     await notifier.unregister(api);
+    if (api.token != null) api.post('/auth/logout').ignore(); // works offline too
     _live?.close();
     _live = null;
     api.token = null;
@@ -313,14 +317,15 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> reloadChannels() async {
     final w = workspace;
     if (w == null) return;
-    // A message arriving mid-request may be missing from the response's unread counts.
+    // A message arriving mid-request may be missing from the response's unread counts. On a
+    // busy server one always does; then nearly right has to do.
     List<Channel> list;
-    int seen;
+    int seen, tries = 0;
     do {
       seen = _messagesSeen;
       list = listOf(await api.get('/workspaces/${w.id}/channels'), Channel.fromJson);
       if (workspace?.id != w.id) return;
-    } while (seen != _messagesSeen);
+    } while (seen != _messagesSeen && ++tries < 3);
     channels = list;
     if (channelId != null && channel == null) {
       channelId = null; // left, or removed from, the open channel
@@ -369,6 +374,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   History history(String id) => _histories.putIfAbsent(id, History.new);
   bool isMe(String userId) => userId == me?.id;
   bool isMine(Message m) => isMe(m.userId) && m.botName == null;
+  Iterable<Member> get people => members.values.where((m) => !m.isFormer);
   Member? get myMembership => members[me?.id];
   bool get isAdmin => myMembership?.isAdmin ?? false;
   bool get isOwner => myMembership?.role == 'owner';
@@ -390,19 +396,17 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     ...?_typing['$channel|$thread']?.keys.map(nameOf),
   ];
 
-  Future<Uint8List> file(String id) => _files.putIfAbsent(id, () {
-    final f = api.download(id);
-    f.ignore();
-    f.then<void>((_) {}, onError: (_) => _files.remove(id)); // allow a retry
-    return f;
-  });
+  Future<Uint8List> file(String id) => _files.get(id);
 
   // ---- navigation ----------------------------------------------------------
 
   Future<void> openChannel(String id) async {
     final c = channelById(id);
     if (c == null) return;
-    if (channelId != id) closeThread();
+    if (channelId != id) {
+      _flushRead();
+      closeThread();
+    }
     unreadFrom = c.unread > 0 ? c.lastReadAt : null;
     channelId = id;
     feed = null;
@@ -418,7 +422,10 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   /// Opens the channel with the message in the middle; replies open in their thread.
   Future<void> openMessage(String channel, String message, {String? parentId}) async {
     if (channelById(channel) == null) return;
-    if (channelId != channel) closeThread();
+    if (channelId != channel) {
+      _flushRead();
+      closeThread();
+    }
     unreadFrom = null;
     channelId = channel;
     feed = null;
@@ -446,6 +453,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   void goHome() {
+    _flushRead();
     channelId = null;
     feed = null;
     closeThread();
@@ -464,6 +472,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         search: search,
       ),
     };
+    _flushRead();
     closeThread();
     channelId = null;
     call.expanded = false;
@@ -691,6 +700,28 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     await api.post('/channels/$id/read');
   }
 
+  Timer? _readTimer;
+
+  /// Channel with a message that is on screen but not yet reported as read.
+  String? _unreported;
+
+  /// Reports a message that arrived while watching; at most every other second, or a lively
+  /// channel would cost a request per message and person.
+  void _readSoon(String id) {
+    if (_readTimer?.isActive ?? false) {
+      _unreported = id;
+      return;
+    }
+    attempt(() => _markRead(id));
+    _readTimer = Timer(const Duration(seconds: 2), _flushRead);
+  }
+
+  void _flushRead() {
+    final id = _unreported;
+    _unreported = null;
+    if (id != null) attempt(() => _markRead(id));
+  }
+
   Future<void> _openResult(Future<dynamic> request) async {
     final id = (await request)['id'] as String;
     await reloadChannels();
@@ -781,6 +812,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       case 'message_created':
         _onCreated(
           Message.fromJson(e['message']),
+          e['workspace_id'],
           mentionsMe: (e['mentioned'] as List).contains(me?.id),
           notify: (e['notify'] as List).contains(me?.id),
         );
@@ -799,9 +831,18 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
         _onCall(e['channel_id'], List<String>.from(e['user_ids']), e['started_by']);
       case 'reminder':
         final r = Reminder.fromJson(e['reminder']);
-        _alert('⏰ 리마인더', r.body, r.channelId, always: true);
+        _alert(
+          '⏰ 리마인더',
+          r.body,
+          r.channelId,
+          workspaceId: e['reminder']['workspace_id'],
+          always: true,
+        );
       case 'channels_changed':
         attempt(reloadChannels);
+      case 'profile_changed':
+        final id = e['user']['id'] as String;
+        if (members[id] case final m?) members[id] = m.withProfile(e['user']);
       case 'members_changed':
         attempt(reloadMembers);
       case 'emoji_changed':
@@ -815,20 +856,33 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     notifyListeners();
   }
 
-  void _onCreated(Message m, {required bool mentionsMe, required bool notify}) {
+  void _onCreated(
+    Message m,
+    String workspaceId, {
+    required bool mentionsMe,
+    required bool notify,
+  }) {
+    if (workspaceId != workspace?.id) {
+      final name = workspaces.where((w) => w.id == workspaceId).firstOrNull?.name;
+      if (notify && !isMine(m)) {
+        final text = m.body.isEmpty ? '파일을 보냈습니다' : plain(m);
+        _alert(name ?? '새 메시지', text, m.channelId, workspaceId: workspaceId);
+      }
+      return;
+    }
     _messagesSeen++;
     _apply(m, created: true);
     _typing['${m.channelId}|${m.parentId}']?.remove(m.userId)?.cancel();
     if (isMine(m)) return;
     final c = channelById(m.channelId);
     if (c == null) {
-      // A conversation we have not listed yet, or one in another workspace.
+      // A conversation we have not listed yet.
       attempt(reloadChannels);
-      if (notify) _alert(m.botName ?? '새 메시지', plain(m), null);
+      if (notify) _alert(authorOf(m), plain(m), m.channelId);
       return;
     }
     if (_watching(c.id)) {
-      attempt(() => _markRead(c.id));
+      _readSoon(c.id);
       return;
     }
     if (m.inChannel) c.unread++;
@@ -851,12 +905,19 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   }
 
   /// A toast while the app is in use, otherwise a system notification.
-  void _alert(String title, String text, String? channel, {bool always = false}) {
+  void _alert(
+    String title,
+    String text,
+    String? channel, {
+    String? workspaceId,
+    bool always = false,
+  }) {
     if (_foreground) {
       notices.add('$title: $text');
       if (!always) return;
     }
-    notifier.show(title, text, workspace?.id, channel, pushed: config.push);
+    final workspace = workspaceId ?? this.workspace?.id;
+    notifier.show(title, text, workspace, channel, pushed: config.push);
   }
 
   void _setTyping(String key, String user) {
@@ -871,6 +932,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     final c = channel;
+    if (state != AppLifecycleState.resumed) _flushRead();
     if (state == AppLifecycleState.resumed && c != null && c.unread > 0) {
       attempt(() => _markRead(c.id));
     }

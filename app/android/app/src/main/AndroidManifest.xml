@@ -12,6 +12,7 @@
     <uses-feature android:name="android.hardware.microphone" android:required="false"/>
     <application
         android:label="마루"
+        android:allowBackup="false"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity

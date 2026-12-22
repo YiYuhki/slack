@@ -14,7 +14,7 @@ use uuid::Uuid;
 
 use super::required;
 use crate::{
-    auth::{self, throttle, AuthUser, ClientIp},
+    auth::{self, throttle, AuthUser, Claims, ClientIp},
     error::{bad, AppError, AppResult},
     AppState,
 };
@@ -239,6 +239,19 @@ pub async fn verify(State(st): State<AppState>, Json(req): Json<Verify>) -> AppR
     signed_in(&st, user).await
 }
 
+/// Ends this session only; the token is useless afterwards even if someone copied it.
+pub async fn logout(State(st): State<AppState>, session: Claims) -> AppResult<StatusCode> {
+    sqlx::query(
+        "INSERT INTO revoked_tokens (id, expires_at) VALUES ($1, to_timestamp($2::bigint))
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(session.jti)
+    .bind(session.exp)
+    .execute(&st.db)
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 // ---- password sign-in -----------------------------------------------------
 
 #[derive(Deserialize)]
@@ -437,9 +450,10 @@ async fn google_exchange(st: &AppState, q: Callback) -> AppResult<String> {
     .bind(&q.state)
     .fetch_one(&st.db)
     .await?;
-    let http = reqwest::Client::new();
     let reply: Value = async {
-        http.post(&g.token_url)
+        st.cfg
+            .http
+            .post(&g.token_url)
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", &code),
@@ -577,9 +591,14 @@ pub async fn update_me(
 }
 
 async fn profile_changed(st: &AppState, user: Uuid) -> AppResult<Json<Me>> {
-    st.emit_peers(user, json!({ "type": "members_changed" }))
-        .await?;
-    Ok(Json(load(st, user).await?))
+    let me = load(st, user).await?;
+    // Carries the change itself: thousands of people must not refetch the member list for it.
+    let event = json!({ "type": "profile_changed", "user": {
+        "id": me.id, "display_name": me.display_name, "avatar_file": me.avatar_file,
+        "status_emoji": me.status_emoji, "status_text": me.status_text,
+    }});
+    st.emit_peers(user, event).await?;
+    Ok(Json(me))
 }
 
 #[derive(Deserialize)]

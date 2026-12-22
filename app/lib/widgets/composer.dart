@@ -108,7 +108,7 @@ class ComposerState extends State<Composer> {
     final next = query == null
         ? <(String, String?)>[]
         : [
-            for (final m in _store.members.values)
+            for (final m in _store.people)
               if (m.name.toLowerCase().contains(query)) (m.name, m.id),
             if (channelMention.startsWith(query)) (channelMention, null),
           ].take(6).toList();

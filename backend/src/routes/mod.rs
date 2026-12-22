@@ -1,6 +1,6 @@
 pub mod calls;
 mod channels;
-mod files;
+pub mod files;
 mod integrations;
 pub mod later;
 pub mod messages;
@@ -27,6 +27,7 @@ pub fn router() -> Router<AppState> {
         .route("/config", get(users::server_config))
         .route("/auth/forgot", post(users::forgot))
         .route("/auth/reset", post(users::reset))
+        .route("/auth/logout", post(users::logout))
         .route("/auth/verify", post(users::verify))
         .route("/auth/google", post(users::google_start))
         .route("/auth/google/callback", get(users::google_callback))

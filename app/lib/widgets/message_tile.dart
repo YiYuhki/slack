@@ -2,7 +2,6 @@ import 'package:file_picker/file_picker.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 import '../format.dart';
 import '../models.dart';
@@ -321,8 +320,7 @@ class _PreviewCard extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context);
     return InkWell(
-      onTap: () =>
-          launchUrl(Uri.parse(preview.url), mode: LaunchMode.externalApplication),
+      onTap: () => openLink(preview.url),
       child: Container(
         margin: const EdgeInsets.only(top: 6),
         padding: const EdgeInsets.fromLTRB(12, 6, 12, 6),
@@ -413,7 +411,10 @@ class _AttachmentView extends StatelessWidget {
                           mainAxisSize: MainAxisSize.min,
                           children: [
                             Flexible(
-                              child: InteractiveViewer(child: Image.memory(snap.data!)),
+                              child: InteractiveViewer(
+                                maxScale: 8,
+                                child: Image.memory(snap.data!, cacheHeight: 4096),
+                              ),
                             ),
                             TextButton.icon(
                               onPressed: () => _save(s),
@@ -426,7 +427,12 @@ class _AttachmentView extends StatelessWidget {
                     ),
                     child: ClipRRect(
                       borderRadius: BorderRadius.circular(8),
-                      child: Image.memory(snap.data!, errorBuilder: (_, _, _) => card),
+                      child: Image.memory(
+                        snap.data!,
+                        cacheHeight: (220 * MediaQuery.devicePixelRatioOf(context))
+                            .round(),
+                        errorBuilder: (_, _, _) => card,
+                      ),
                     ),
                   ),
                 ),

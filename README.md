@@ -94,7 +94,7 @@ GitHub의 Actions 탭에서 `Build apps`를 실행하면 모든 플랫폼을 빌
 
 ```bash
 cd backend && cargo test
-DATABASE_URL=postgres://... backend/tests/e2e.sh   # 빈 DB, Node 22+
+DATABASE_URL=postgres://... backend/tests/e2e.sh   # 빈 DB, Node 22+, psql
 cd app && flutter analyze && flutter test
 ```
 
@@ -103,4 +103,6 @@ cd app && flutter analyze && flutter test
 - HTTPS 프록시 뒤에서 실행하세요. 로그인 제한은 IP도 보므로, 앞에 프록시를 두면 `app/nginx.conf`에 `set_real_ip_from`과 `real_ip_header`를 설정해야 모든 사용자가 같은 IP로 묶이지 않습니다.
 - 백엔드를 직접 노출할 때는 `TRUST_PROXY`를 켜지 마세요.
 - 백엔드는 여러 대로 늘릴 수 있습니다. 같은 DB와 `JWT_SECRET`, 공유 업로드 폴더(`UPLOAD_DIR`)를 쓰면 실시간 이벤트가 PostgreSQL을 통해 전달됩니다.
+- `app/nginx.conf`가 보안 헤더(CSP 등)를 붙입니다. 다른 웹 서버를 쓰면 같은 헤더를 설정하세요.
+- 의존성 취약점은 `backend`에서 `cargo audit`로 확인합니다.
 - 이모지 데이터는 [emojibase](https://emojibase.dev)(MIT)입니다.

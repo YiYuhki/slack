@@ -6,7 +6,7 @@ use std::{
         atomic::{AtomicU64, Ordering},
         Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -259,22 +259,30 @@ pub async fn handler(State(state): State<AppState>, upgrade: WebSocketUpgrade) -
 }
 
 /// The token arrives as the first frame rather than in the URL, which would end up in logs.
-async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Option<Uuid> {
+async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Option<(Uuid, String)> {
     let first = tokio::time::timeout(Duration::from_secs(10), socket.recv()).await;
     let Ok(Some(Ok(Message::Text(text)))) = first else {
         return None;
     };
     match serde_json::from_str(&text) {
-        Ok(ClientEvent::Auth { token }) => auth::verify_token(state, &token).await.ok(),
+        Ok(ClientEvent::Auth { token }) => {
+            let claims = auth::verify_token(state, &token).await.ok()?;
+            Some((claims.sub, token))
+        }
         _ => None,
     }
 }
 
 async fn run(state: AppState, mut socket: WebSocket) {
-    let Some(user) = authenticate(&state, &mut socket).await else {
+    let Some((user, token)) = authenticate(&state, &mut socket).await else {
         return;
     };
     let (id, mut rx) = state.hub.register(user);
+    // Again, in case the session was revoked before the socket could be told so.
+    if auth::verify_token(&state, &token).await.is_err() {
+        state.hub.unregister(user, id);
+        return;
+    }
     if let Err(e) = state.sync_presence(user).await {
         tracing::warn!("presence: {e}");
     }
@@ -282,6 +290,7 @@ async fn run(state: AppState, mut socket: WebSocket) {
     let (mut sink, mut stream) = socket.split();
     let mut ping = tokio::time::interval(Duration::from_secs(25));
     let mut idle = 0;
+    let mut typed: Option<Instant> = None;
     let ready = Message::Text(json!({ "type": "ready" }).to_string().into());
     let mut alive = sink.send(ready).await.is_ok();
     while alive {
@@ -297,7 +306,13 @@ async fn run(state: AppState, mut socket: WebSocket) {
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {
                     idle = 0;
+                    // Apps send this every few seconds; more would only burden everyone else.
+                    let soon = typed.is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+                    if soon {
+                        continue;
+                    }
                     if let Ok(ClientEvent::Typing { channel_id, parent_id }) = serde_json::from_str(&text) {
+                        typed = Some(Instant::now());
                         typing(&state, user, channel_id, parent_id).await;
                     }
                 }

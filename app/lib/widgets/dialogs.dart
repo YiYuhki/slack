@@ -202,7 +202,7 @@ void showNewDm(BuildContext context) {
     builder: (_) => _PeoplePicker(
       title: '새 메시지',
       action: '대화 시작',
-      people: [...s.members.values],
+      people: [...s.people],
       onSubmit: s.openDm,
     ),
   );
@@ -213,7 +213,7 @@ Future<void> showChannelMembers(BuildContext context, Channel c) async {
   var ids = <String>[];
   if (!await s.attempt(() async => ids = await s.channelMembers(c.id))) return;
   if (!context.mounted) return;
-  final outside = [...s.members.values.where((m) => !ids.contains(m.id))];
+  final outside = [...s.people.where((m) => !ids.contains(m.id))];
   showDialog(
     context: context,
     builder: (context) => AlertDialog(
@@ -224,7 +224,7 @@ Future<void> showChannelMembers(BuildContext context, Channel c) async {
           shrinkWrap: true,
           children: [
             for (final id in ids)
-              if (s.members[id] case final m?) _PersonTile(m),
+              if (s.members[id] case final m? when !m.isFormer) _PersonTile(m),
           ],
         ),
       ),
@@ -405,7 +405,7 @@ class _QuickSwitcherState extends State<_QuickSwitcher> {
       for (final c in s.channels)
         if (c.isDm && s.dmOthers(c).length == 1) s.dmOthers(c).first,
     };
-    final people = s.members.values.where(
+    final people = s.people.where(
       (m) => !s.isMe(m.id) && !inDm.contains(m.id) && m.name.toLowerCase().contains(q),
     );
     final results = <(Widget, String, VoidCallback)>[

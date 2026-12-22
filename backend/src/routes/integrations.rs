@@ -125,7 +125,9 @@ pub async fn receive(
     throttle(&st, &format!("hook:{id}"), 60, 1).await?;
     let event = headers.get("x-github-event").and_then(|v| v.to_str().ok());
     let text = match event {
-        Some(event) => github_text(event, &body),
+        // Anyone can open an issue on a public repository; that must not page the channel.
+        Some(event) => github_text(event, &body)
+            .map(|t| t.replace("<!", "<\u{200b}!").replace("<@", "<\u{200b}@")),
         None => Some(
             body["text"]
                 .as_str()
@@ -137,7 +139,8 @@ pub async fn receive(
     if let Some(text) = text {
         let bot = body["username"]
             .as_str()
-            .filter(|_| event.is_none())
+            .map(str::trim)
+            .filter(|n| event.is_none() && !n.is_empty())
             .unwrap_or(&name);
         let bot: String = bot.chars().take(80).collect();
         let new = New {
@@ -239,8 +242,14 @@ pub fn send_out(st: &AppState, message: &messages::Message, author: String) {
     .to_string();
     tokio::spawn(async move {
         let hooks: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-            "SELECT created_by, name, secret, url FROM webhooks
-             WHERE channel_id = $1 AND url IS NOT NULL",
+            // Only while its creator could still set it up: someone who was removed must not go
+            // on receiving the channel.
+            "SELECT w.created_by, w.name, w.secret, w.url FROM webhooks w
+             JOIN channels c ON c.id = w.channel_id
+             JOIN channel_members cm ON cm.channel_id = c.id AND cm.user_id = w.created_by
+             JOIN workspace_members wm ON wm.workspace_id = c.workspace_id
+                  AND wm.user_id = w.created_by AND wm.role IN ('owner', 'admin')
+             WHERE w.channel_id = $1 AND w.url IS NOT NULL",
         )
         .bind(channel)
         .fetch_all(&st.db)

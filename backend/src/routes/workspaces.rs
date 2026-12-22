@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::{require_admin, require_workspace, required, role_of, users::random_token};
+use super::{calls, require_admin, require_workspace, required, role_of, users::random_token};
 use crate::{
     auth::{throttle, AuthUser},
     error::{bad, AppError, AppResult},
@@ -107,6 +107,11 @@ pub async fn join(
     .await?
     .rows_affected();
     if added > 0 {
+        sqlx::query("DELETE FROM former_members WHERE workspace_id = $1 AND user_id = $2")
+            .bind(ws.id)
+            .bind(user)
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(
             "INSERT INTO channel_members (channel_id, user_id)
              SELECT id, $2 FROM channels WHERE workspace_id = $1 AND is_default
@@ -138,6 +143,8 @@ pub struct Member {
     online: bool,
 }
 
+/// Includes people who left, with the role `former` and no address, so that what they wrote
+/// keeps its author. They come first: where names clash, clients let the current member win.
 pub async fn members(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
@@ -145,11 +152,17 @@ pub async fn members(
 ) -> AppResult<Json<Vec<Member>>> {
     require_workspace(&st.db, id, user).await?;
     let rows = sqlx::query_as(
-        "SELECT u.id, u.display_name, u.email, u.avatar_color, u.avatar_file, u.status_emoji,
+        "SELECT * FROM (
+         SELECT u.id, u.display_name, u.email, u.avatar_color, u.avatar_file, u.status_emoji,
                 u.status_text, m.role,
                 EXISTS (SELECT 1 FROM live_users l WHERE l.user_id = u.id) AS online
          FROM workspace_members m JOIN users u ON u.id = m.user_id
-         WHERE m.workspace_id = $1 ORDER BY u.display_name, u.id",
+         WHERE m.workspace_id = $1
+         UNION ALL
+         SELECT u.id, u.display_name, '', u.avatar_color, NULL, '', '', 'former', false
+         FROM former_members f JOIN users u ON u.id = f.user_id
+         WHERE f.workspace_id = $1
+         ) everyone ORDER BY role <> 'former', display_name, id",
     )
     .bind(id)
     .fetch_all(&st.db)
@@ -272,6 +285,36 @@ pub async fn remove_member(
         return Err(AppError::Forbidden);
     }
     let mut tx = st.db.begin().await?;
+    let removed = sqlx::query(
+        "DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2 AND role = $3",
+    )
+    .bind(id)
+    .bind(target)
+    .bind(theirs)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if removed == 0 {
+        // Made owner a moment ago, for instance.
+        return Err(AppError::Conflict(
+            "그 사이 역할이 바뀌었습니다. 다시 시도해 주세요".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO former_members (workspace_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(id)
+    .bind(target)
+    .execute(&mut *tx)
+    .await?;
+    let channels: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT cm.channel_id FROM channel_members cm JOIN channels c ON c.id = cm.channel_id
+         WHERE c.workspace_id = $1 AND cm.user_id = $2",
+    )
+    .bind(id)
+    .bind(target)
+    .fetch_all(&mut *tx)
+    .await?;
     sqlx::query(
         "DELETE FROM channel_members cm USING channels c
          WHERE c.id = cm.channel_id AND c.workspace_id = $1 AND c.kind <> 'dm' AND cm.user_id = $2",
@@ -280,12 +323,8 @@ pub async fn remove_member(
     .bind(target)
     .execute(&mut *tx)
     .await?;
-    sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1 AND user_id = $2")
-        .bind(id)
-        .bind(target)
-        .execute(&mut *tx)
-        .await?;
     tx.commit().await?;
+    calls::kick(&st, target, channels);
     if target != user {
         new_invite(&st, id).await?; // they know the current code
     }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math';
 
 import 'package:dio/dio.dart' as dio;
 import 'package:flutter/foundation.dart';
@@ -51,10 +52,13 @@ class Api {
 
   Map<String, String> get _auth => {if (token != null) 'authorization': 'Bearer $token'};
 
-  Future<http.Response> _guard(Future<http.Response> Function() run) async {
+  Future<http.Response> _guard(
+    Future<http.Response> Function() run, {
+    Duration timeout = const Duration(seconds: 60),
+  }) async {
     final http.Response res;
     try {
-      res = await run().timeout(const Duration(seconds: 60));
+      res = await run().timeout(timeout);
     } on Exception {
       throw ApiException(0, '서버에 연결할 수 없습니다');
     }
@@ -119,7 +123,11 @@ class Api {
 
   Future<Uint8List> download(String id) async {
     final uri = Uri.parse('$apiBase/api/files/$id');
-    return (await _guard(() => _client.get(uri, headers: _auth))).bodyBytes;
+    final res = await _guard(
+      () => _client.get(uri, headers: _auth),
+      timeout: const Duration(minutes: 10), // 25 MB over a slow connection
+    );
+    return res.bodyBytes;
   }
 }
 
@@ -132,6 +140,46 @@ String mimeType(String name) => switch (name.split('.').last.toLowerCase()) {
   'txt' || 'md' || 'log' => 'text/plain',
   _ => 'application/octet-stream',
 };
+
+/// Downloaded files, up to [maxBytes]; the least recently used go first.
+class FileCache {
+  FileCache(this._fetch, {this.maxBytes = 100 * 1024 * 1024});
+  final Future<Uint8List> Function(String id) _fetch;
+  final int maxBytes;
+  final _files = <String, Future<Uint8List>>{};
+  final _sizes = <String, int>{};
+
+  Future<Uint8List> get(String id) {
+    final file = _files.remove(id) ?? _load(id);
+    return _files[id] = file; // moves it to the end
+  }
+
+  Future<Uint8List> _load(String id) {
+    final file = _fetch(id);
+    file.then<void>(
+      (bytes) {
+        if (!identical(_files[id], file)) return; // cleared meanwhile
+        _sizes[id] = bytes.length;
+        var total = _sizes.values.fold(0, (a, b) => a + b);
+        for (final old in [..._files.keys]) {
+          if (total <= maxBytes) break;
+          if (old == id || !_sizes.containsKey(old)) continue;
+          total -= _sizes.remove(old)!;
+          _files.remove(old);
+        }
+      },
+      onError: (_) {
+        _files.remove(id); // allow a retry
+      },
+    );
+    return file;
+  }
+
+  void clear() {
+    _files.clear();
+    _sizes.clear();
+  }
+}
 
 /// A websocket that reconnects with backoff until [close] is called.
 class Realtime {
@@ -169,8 +217,9 @@ class Realtime {
     }
     if (_closed) return;
     onStatus(false);
-    final seconds = 1 << (_attempts++).clamp(0, 5);
-    _retry = Timer(Duration(seconds: seconds), _connect);
+    // Spread out, so that a restarted server is not met by everyone at once.
+    final wait = (1000 << (_attempts++).clamp(0, 5)) * (.5 + Random().nextDouble());
+    _retry = Timer(Duration(milliseconds: wait.round()), _connect);
   }
 
   void send(Json event) => _socket?.sink.add(jsonEncode(event));

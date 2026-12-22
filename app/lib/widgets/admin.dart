@@ -86,13 +86,13 @@ class _WorkspaceMembers extends StatelessWidget {
         ),
     ];
     return AlertDialog(
-      title: Text('멤버 ${s.members.length}명'),
+      title: Text('멤버 ${s.people.length}명'),
       content: SizedBox(
         width: 440,
         child: ListView(
           shrinkWrap: true,
           children: [
-            for (final m in s.members.values)
+            for (final m in s.people)
               ListTile(
                 leading: Avatar(m.id, size: 30, presence: true),
                 title: Text(m.name),

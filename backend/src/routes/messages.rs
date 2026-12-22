@@ -9,12 +9,12 @@ use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, QueryBuilder};
 use uuid::Uuid;
 
-use super::{channel_access, integrations, require_member, require_workspace};
+use super::{channel_access, files, integrations, require_member, require_workspace};
 use crate::{
-    auth::AuthUser,
+    auth::{throttle, AuthUser},
     error::{bad, AppError, AppResult},
     net, push, AppState,
 };
@@ -280,6 +280,7 @@ pub async fn send(
     Path(channel): Path<Uuid>,
     Json(req): Json<Send>,
 ) -> AppResult<Json<Message>> {
+    limit_writes(&st, user).await?;
     let new = New {
         parent_id: req.parent_id,
         broadcast: req.broadcast,
@@ -287,6 +288,11 @@ pub async fn send(
         ..New::text(channel, user, req.body)
     };
     Ok(Json(create(&st, new).await?))
+}
+
+/// Far above what a person does by hand; every write reaches the whole channel.
+async fn limit_writes(st: &AppState, user: Uuid) -> AppResult<()> {
+    throttle(st, &format!("write:{user}"), 240, 1).await
 }
 
 pub struct New {
@@ -377,7 +383,8 @@ pub async fn create(st: &AppState, new: New) -> AppResult<Message> {
     st.emit_channel(
         new.channel_id,
         json!({
-            "type": "message_created", "message": msg, "mentioned": mentioned, "notify": notify,
+            "type": "message_created", "workspace_id": access.workspace_id, "message": msg,
+            "mentioned": mentioned, "notify": notify,
         }),
     )
     .await?;
@@ -498,6 +505,7 @@ pub async fn edit(
     Path(id): Path<Uuid>,
     Json(req): Json<Edit>,
 ) -> AppResult<Json<Message>> {
+    limit_writes(&st, user).await?;
     let msg = actionable(&st, id, user).await?;
     if msg.user_id != user || msg.bot_name.is_some() {
         return Err(AppError::Forbidden);
@@ -569,9 +577,7 @@ pub async fn delete(
     }
     tx.commit().await?;
     for f in &msg.files {
-        if let Err(e) = tokio::fs::remove_file(st.cfg.upload_dir.join(f.id.to_string())).await {
-            tracing::warn!("removing file {}: {e}", f.id);
-        }
+        files::remove_from_disk(&st, f.id).await;
     }
     emit_updated(&st, id).await?;
     if let Some(parent) = msg.parent_id {
@@ -613,6 +619,7 @@ pub async fn react(
     Path(id): Path<Uuid>,
     Json(req): Json<React>,
 ) -> AppResult<Json<Message>> {
+    limit_writes(&st, user).await?;
     actionable(&st, id, user).await?;
     let emoji = req.emoji.trim();
     if !is_emoji(&st, emoji, id).await? {
@@ -627,6 +634,17 @@ pub async fn react(
             .await?
             .rows_affected();
     if removed == 0 {
+        let full: bool = sqlx::query_scalar(
+            "SELECT count(DISTINCT emoji) >= 50 AND NOT bool_or(emoji = $2)
+             FROM reactions WHERE message_id = $1",
+        )
+        .bind(id)
+        .bind(emoji)
+        .fetch_one(&st.db)
+        .await?;
+        if full {
+            return Err(bad("이 메시지에는 반응을 더 추가할 수 없습니다"));
+        }
         sqlx::query(
             "INSERT INTO reactions (message_id, user_id, emoji) VALUES ($1, $2, $3)
              ON CONFLICT DO NOTHING",
@@ -734,26 +752,57 @@ pub async fn search(
 ) -> AppResult<Json<Vec<Message>>> {
     require_workspace(&st.db, ws, user).await?;
     let q = req.q.trim();
-    let rows = sqlx::query_as(&format!(
-        "{COLLECT} AND ($3::text IS NULL OR m.body ILIKE $3 OR EXISTS
-                (SELECT 1 FROM files f WHERE f.message_id = m.id AND f.filename ILIKE $3))
-           AND ($4::uuid IS NULL OR (m.user_id = $4 AND m.bot_name IS NULL))
-           AND ($5::uuid IS NULL OR m.channel_id = $5)
-           AND ($6::timestamptz IS NULL OR m.created_at >= $6)
-           AND ($7::timestamptz IS NULL OR m.created_at < $7)
-           AND (NOT $8 OR EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id))
-         ORDER BY m.created_at DESC LIMIT 100"
-    ))
-    .bind(ws)
-    .bind(user)
-    .bind((!q.is_empty()).then(|| format!("%{}%", escape_like(q))))
-    .bind(req.from)
-    .bind(req.channel)
-    .bind(req.after)
-    .bind(req.before)
-    .bind(req.has_file)
-    .fetch_all(&st.db)
-    .await?;
+    let pattern = (!q.is_empty()).then(|| format!("%{}%", escape_like(q)));
+    let in_files = "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id";
+    // One subquery per place to look: a single one with OR could not use the text indexes.
+    let mut sql = QueryBuilder::new("SELECT * FROM messages WHERE id IN (");
+    let places = if pattern.is_some() { 2 } else { 1 };
+    for place in 0..places {
+        if place > 0 {
+            sql.push(" UNION ALL ");
+        }
+        sql.push(
+            "(SELECT m.id FROM messages m
+              JOIN channels c ON c.id = m.channel_id
+              JOIN channel_members cm ON cm.channel_id = c.id
+              WHERE NOT m.deleted AND c.workspace_id = ",
+        )
+        .push_bind(ws)
+        .push(" AND cm.user_id = ")
+        .push_bind(user);
+        if let Some(from) = req.from {
+            sql.push(" AND m.bot_name IS NULL AND m.user_id = ")
+                .push_bind(from);
+        }
+        if let Some(channel) = req.channel {
+            sql.push(" AND m.channel_id = ").push_bind(channel);
+        }
+        if let Some(after) = req.after {
+            sql.push(" AND m.created_at >= ").push_bind(after);
+        }
+        if let Some(before) = req.before {
+            sql.push(" AND m.created_at < ").push_bind(before);
+        }
+        if req.has_file {
+            sql.push(format!(" AND {in_files})"));
+        }
+        match (&pattern, place) {
+            (Some(p), 0) => sql.push(" AND m.body ILIKE ").push_bind(p),
+            (Some(p), _) => sql
+                .push(" AND m.id IN (SELECT message_id FROM files WHERE filename ILIKE ")
+                .push_bind(p)
+                .push(")"),
+            (None, _) => &mut sql,
+        };
+        sql.push(" ORDER BY m.created_at DESC LIMIT 100)");
+    }
+    sql.push(") ORDER BY created_at DESC LIMIT 100");
+    // Not kept as a prepared statement: the best plan depends on how common the text is.
+    let rows = sql
+        .build_query_as()
+        .persistent(false)
+        .fetch_all(&st.db)
+        .await?;
     Ok(Json(hydrate(&st.db, rows).await?))
 }
 
@@ -779,8 +828,10 @@ pub async fn threads(
     AuthUser(user): AuthUser,
     Path(ws): Path<Uuid>,
 ) -> AppResult<Json<Vec<Message>>> {
-    let filter = "m.reply_count > 0 AND (m.user_id = $2 OR EXISTS
-        (SELECT 1 FROM messages r WHERE r.parent_id = m.id AND r.user_id = $2 AND NOT r.deleted))
+    // Starts from the caller's own messages, of which there are far fewer than threads.
+    let filter = "m.reply_count > 0 AND m.id IN
+        (SELECT coalesce(r.parent_id, r.id) FROM messages r WHERE r.user_id = $2 AND NOT r.deleted
+           AND (r.parent_id IS NOT NULL OR r.reply_count > 0))
         ORDER BY m.last_reply_at DESC";
     collect(&st, ws, user, filter).await
 }
