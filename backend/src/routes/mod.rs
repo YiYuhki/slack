@@ -109,6 +109,7 @@ pub fn router() -> Router<AppState> {
         .route("/workspaces/{id}/mentions", get(messages::mentions))
         .route("/workspaces/{id}/threads", get(messages::threads))
         .route("/workspaces/{id}/saved", get(messages::saved))
+        .route("/workspaces/{id}/saved/ids", get(messages::saved_ids))
         .route("/channels/{id}", axum::routing::patch(channels::update))
         .route("/channels/{id}/join", post(channels::join))
         .route("/channels/{id}/leave", post(channels::leave))

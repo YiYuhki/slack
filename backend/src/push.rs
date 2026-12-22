@@ -1,6 +1,5 @@
 //! Mobile push through Firebase Cloud Messaging (HTTP v1).
 use anyhow::Context;
-use chrono::{DateTime, Duration, Utc};
 use futures_util::{stream, StreamExt};
 use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 use serde::Deserialize;
@@ -8,7 +7,7 @@ use serde_json::{json, Value};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use crate::AppState;
+use crate::{clock::Moment, AppState};
 
 #[derive(Deserialize)]
 struct Account {
@@ -23,7 +22,7 @@ pub struct Push {
     key: EncodingKey,
     api: String,
     http: reqwest::Client,
-    access: Mutex<Option<(String, DateTime<Utc>)>>,
+    access: Mutex<Option<(String, Moment)>>,
 }
 
 impl Push {
@@ -43,7 +42,7 @@ impl Push {
 
     async fn access_token(&self) -> anyhow::Result<String> {
         let mut cached = self.access.lock().await;
-        let now = Utc::now();
+        let now = Moment::now();
         if let Some((token, expires)) = &*cached {
             if *expires > now {
                 return Ok(token.clone());
@@ -53,8 +52,8 @@ impl Push {
             "iss": self.account.client_email,
             "scope": "https://www.googleapis.com/auth/firebase.messaging",
             "aud": self.account.token_uri,
-            "iat": now.timestamp(),
-            "exp": now.timestamp() + 3600,
+            "iat": now.unix(),
+            "exp": now.unix() + 3600,
         });
         let assertion = encode(&Header::new(Algorithm::RS256), &claims, &self.key)?;
         let reply: Value = self
@@ -73,7 +72,7 @@ impl Push {
             .as_str()
             .context("no access_token")?
             .to_owned();
-        *cached = Some((token.clone(), now + Duration::minutes(50)));
+        *cached = Some((token.clone(), now + time::Duration::minutes(50)));
         Ok(token)
     }
 

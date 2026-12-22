@@ -5,17 +5,16 @@ use axum::{
     response::Html,
     Json,
 };
-use chrono::{DateTime, Utc};
 use lettre::{AsyncTransport, Message as Email};
 use rand::{distributions::Alphanumeric, Rng};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{calls, files, messages::limit_writes, required, workspaces};
 use crate::{
     auth::{self, throttle, AuthUser, Claims, ClientIp},
+    clock::Moment,
     error::{bad, AppError, AppResult},
     AppState,
 };
@@ -31,7 +30,7 @@ pub struct Me {
     status_text: String,
     quiet_start: Option<i32>,
     quiet_end: Option<i32>,
-    snooze_until: Option<DateTime<Utc>>,
+    snooze_until: Option<Moment>,
     /// False for accounts that only sign in with Google.
     has_password: bool,
 }
@@ -639,7 +638,7 @@ pub struct Quiet {
     start: Option<i32>,
     end: Option<i32>,
     utc_offset: i32,
-    snooze_until: Option<DateTime<Utc>>,
+    snooze_until: Option<Moment>,
 }
 
 pub async fn set_quiet(
@@ -740,7 +739,7 @@ pub async fn delete_account(
     .bind(user)
     .fetch_all(&mut *tx)
     .await?;
-    let (mut left, mut channels, mut orphans) = (vec![], vec![], vec![]);
+    let (mut left, mut channels) = (vec![], vec![]);
     for (ws, name, role) in mine {
         let others: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = $1 AND user_id <> $2)",
@@ -763,7 +762,17 @@ pub async fn delete_account(
             channels.extend(workspaces::clear_membership(&mut tx, ws, user).await?);
             left.push(ws);
         } else {
-            orphans.extend(delete_workspace(&mut tx, ws).await?);
+            // Out of reach at once; `jobs` deletes the content, which can take a while.
+            sqlx::query("UPDATE workspaces SET invite_code = $2 WHERE id = $1")
+                .bind(ws)
+                .bind(random_token(16))
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("DELETE FROM workspace_members WHERE workspace_id = $1")
+                .bind(ws)
+                .execute(&mut *tx)
+                .await?;
+            channels.extend(workspaces::clear_membership(&mut tx, ws, user).await?);
         }
     }
     let avatar: Option<Uuid> = sqlx::query_scalar("SELECT avatar_file FROM users WHERE id = $1")
@@ -786,7 +795,6 @@ pub async fn delete_account(
             .bind(file)
             .execute(&mut *tx)
             .await?;
-        orphans.push(file);
     }
     for sql in [
         "DELETE FROM device_tokens WHERE user_id = $1",
@@ -805,7 +813,7 @@ pub async fn delete_account(
         .await?;
     tx.commit().await?;
 
-    for file in orphans {
+    if let Some(file) = avatar {
         files::remove_from_disk(&st, file).await;
     }
     calls::kick(&st, user, channels);
@@ -814,23 +822,4 @@ pub async fn delete_account(
         workspaces::emit_member(&st, ws, user).await?;
     }
     Ok(StatusCode::NO_CONTENT)
-}
-
-/// Returns the files to remove from disk once the transaction is through.
-async fn delete_workspace(conn: &mut PgConnection, ws: Uuid) -> AppResult<Vec<Uuid>> {
-    let files: Vec<Uuid> = sqlx::query_scalar(
-        "DELETE FROM files WHERE id IN (
-             SELECT f.id FROM files f JOIN messages m ON m.id = f.message_id
-             JOIN channels c ON c.id = m.channel_id WHERE c.workspace_id = $1
-             UNION ALL SELECT file_id FROM custom_emoji WHERE workspace_id = $1)
-         RETURNING id",
-    )
-    .bind(ws)
-    .fetch_all(&mut *conn)
-    .await?;
-    sqlx::query("DELETE FROM workspaces WHERE id = $1")
-        .bind(ws)
-        .execute(conn)
-        .await?;
-    Ok(files)
 }

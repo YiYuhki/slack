@@ -5,7 +5,6 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
@@ -13,6 +12,7 @@ use uuid::Uuid;
 use super::{channel_access, require_admin, require_member, required};
 use crate::{
     auth::{throttle, AuthUser},
+    clock::Moment,
     error::{bad, AppError, AppResult},
     AppState,
 };
@@ -30,7 +30,7 @@ pub struct Doc {
     body: String,
     created_by: Uuid,
     updated_by: Uuid,
-    updated_at: DateTime<Utc>,
+    updated_at: Moment,
 }
 
 async fn load(st: &AppState, id: Uuid) -> AppResult<Doc> {
@@ -230,7 +230,7 @@ pub struct Revision {
     user_id: Uuid,
     /// How the text begins.
     preview: String,
-    updated_at: DateTime<Utc>,
+    updated_at: Moment,
 }
 
 /// Newest first; the first one is the current text.

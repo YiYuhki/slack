@@ -7,10 +7,10 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Days, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use time::{macros::format_description, Date, Duration, PrimitiveDateTime, UtcOffset};
 use uuid::Uuid;
 
 use super::{
@@ -21,6 +21,7 @@ use super::{
 use crate::{
     ai::{Ai, Effort},
     auth::{throttle, AuthUser},
+    clock::Moment,
     error::{bad, AppError, AppResult},
     AppState,
 };
@@ -72,7 +73,7 @@ async fn metered<T>(
         return Err(bad("이 워크스페이스에서는 AI 기능이 꺼져 있습니다"));
     };
     throttle(st, &format!("ai:{user}"), 10, 1).await?;
-    let day: Option<NaiveDate> = sqlx::query_scalar(
+    let day: Option<Date> = sqlx::query_scalar(
         "INSERT INTO ai_usage AS u (user_id) SELECT $1 WHERE $2 > 0
          ON CONFLICT (user_id, day) DO UPDATE SET used = u.used + 1 WHERE u.used < $2
          RETURNING day",
@@ -109,8 +110,8 @@ pub struct Locale {
 }
 
 impl Locale {
-    fn zone(&self) -> FixedOffset {
-        FixedOffset::east_opt(self.utc_offset.clamp(-1439, 1439) * 60).unwrap()
+    fn zone(&self) -> UtcOffset {
+        UtcOffset::from_whole_seconds(self.utc_offset.clamp(-1439, 1439) * 60).unwrap()
     }
 
     /// Checked because it becomes part of the instructions.
@@ -125,19 +126,18 @@ impl Locale {
     }
 
     fn now(&self) -> String {
-        Utc::now()
-            .with_timezone(&self.zone())
-            .format("%Y-%m-%d %H:%M (%A)")
-            .to_string()
+        let format = format_description!("[year]-[month]-[day] [hour]:[minute] ([weekday])");
+        let now = Moment::now().0.to_offset(self.zone());
+        now.format(format).unwrap_or_default()
     }
 
-    fn midnight(&self, day: NaiveDate) -> Option<DateTime<Utc>> {
-        self.moment(day.and_time(NaiveTime::MIN))
+    fn midnight(&self, day: Date) -> Option<Moment> {
+        self.moment(day.midnight())
     }
 
-    fn moment(&self, local: NaiveDateTime) -> Option<DateTime<Utc>> {
-        let at = self.zone().from_local_datetime(&local).single()?;
-        Some(at.with_timezone(&Utc))
+    fn moment(&self, local: PrimitiveDateTime) -> Option<Moment> {
+        let at = local.assume_offset(self.zone());
+        at.checked_to_offset(UtcOffset::UTC).map(Moment)
     }
 }
 
@@ -155,7 +155,7 @@ struct Line {
     author: String,
     body: String,
     files: Vec<String>,
-    created_at: DateTime<Utc>,
+    created_at: Moment,
 }
 
 /// What the model gets to read. Messages are numbered so that it can point to them.
@@ -198,13 +198,14 @@ impl Transcript {
         lines.truncate(kept);
         lines.reverse();
         let zone = locale.zone();
+        let minutes = format_description!("[year]-[month]-[day] [hour]:[minute]");
         let numbers: HashMap<Uuid, usize> =
             lines.iter().enumerate().map(|(i, l)| (l.id, i)).collect();
         let mut text = String::new();
         for (n, l) in lines.iter().enumerate() {
             let mut line = json!({
                 "n": n,
-                "time": l.created_at.with_timezone(&zone).format("%Y-%m-%d %H:%M").to_string(),
+                "time": l.created_at.0.to_offset(zone).format(minutes).unwrap_or_default(),
                 "channel": l.channel.as_deref().unwrap_or("(direct message)"),
                 "author": l.author,
                 "text": l.body,
@@ -337,10 +338,13 @@ async fn find(
     plan: &Plan,
     locale: &Locale,
 ) -> AppResult<Vec<Uuid>> {
-    let day = |d: &Option<String>| d.as_deref()?.trim().parse::<NaiveDate>().ok();
+    let day = |d: &Option<String>| {
+        let format = format_description!("[year]-[month]-[day]");
+        Date::parse(d.as_deref()?.trim(), format).ok()
+    };
     let after = day(&plan.after).and_then(|d| locale.midnight(d));
     let before = day(&plan.before)
-        .and_then(|d| d.checked_add_days(Days::new(1)))
+        .and_then(|d| d.checked_add(Duration::days(1)))
         .and_then(|d| locale.midnight(d));
     let from = named(
         st,
@@ -369,7 +373,7 @@ async fn find(
     }
     // The filters are guesses too: without any result, look everywhere.
     for filters in [true, false] {
-        let mut score: HashMap<Uuid, (usize, DateTime<Utc>)> = HashMap::new();
+        let mut score: HashMap<Uuid, (usize, Moment)> = HashMap::new();
         for term in &terms {
             let mut search = Search::text(term);
             if filters {
@@ -445,7 +449,7 @@ async fn with_context(st: &AppState, found: &[Uuid]) -> AppResult<Vec<Uuid>> {
 #[derive(Deserialize)]
 pub struct Range {
     /// Only what was said since; the latest messages otherwise.
-    after: Option<DateTime<Utc>>,
+    after: Option<Moment>,
     /// Only this thread.
     thread: Option<Uuid>,
     #[serde(flatten)]
@@ -540,7 +544,7 @@ struct Task {
 pub struct FoundTask {
     title: String,
     assignee: Option<String>,
-    due: Option<DateTime<Utc>>,
+    due: Option<Moment>,
     channel_id: Uuid,
     message_id: Uuid,
     parent_id: Option<Uuid>,
@@ -585,11 +589,10 @@ pub async fn tasks(
     })))
 }
 
-fn parse_due(text: &str, locale: &Locale) -> Option<DateTime<Utc>> {
+fn parse_due(text: &str, locale: &Locale) -> Option<Moment> {
     let text = text.trim();
-    let local = ["%Y-%m-%dT%H:%M", "%Y-%m-%dT%H:%M:%S"]
-        .iter()
-        .find_map(|f| NaiveDateTime::parse_from_str(text, f).ok())?;
+    let format = format_description!("[year]-[month]-[day]T[hour]:[minute][optional [:[second]]]");
+    let local = PrimitiveDateTime::parse(text, format).ok()?;
     locale.moment(local)
 }
 
@@ -635,7 +638,8 @@ mod tests {
             language: "ko".into(),
         };
         let due = parse_due("2026-03-02T09:00", &seoul).unwrap();
-        assert_eq!(due.to_rfc3339(), "2026-03-02T00:00:00+00:00");
+        assert_eq!(due.0, time::macros::datetime!(2026-03-02 0:00 UTC));
+        assert_eq!(parse_due("2026-03-02T09:00:00", &seoul), Some(due));
         assert!(parse_due("soon", &seoul).is_none());
         assert!(seoul.language().is_ok());
         let odd = Locale {

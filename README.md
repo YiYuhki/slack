@@ -110,6 +110,7 @@ GitHub의 Actions 탭에서 `Build apps`를 실행하면 모든 플랫폼을 빌
 cd backend && cargo test
 DATABASE_URL=postgres://... backend/tests/e2e.sh   # 빈 DB, Node 22+, psql
 cd app && flutter analyze && flutter test
+cd app && flutter test integration_test -d 기기 --dart-define=SERVER=http://...   # 메일 설정이 없는 실제 서버에 붙여 앱 전체를 확인
 ```
 
 ## 운영 시 참고

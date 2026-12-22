@@ -359,6 +359,43 @@ test('long threads come in pages', async () => {
   assert.deepEqual(first.map((m) => m.body), ['root', '0', '1', '2', '3', '4']);
 });
 
+test('lists of messages come in pages', async () => {
+  const p = await person('Collector');
+  const q = await person('Caller');
+  const w = await p.api('POST', '/workspaces', { name: 'Lists' });
+  await q.api('POST', '/workspaces/join', { invite_code: w.invite_code });
+  const [c] = await p.api('GET', `/workspaces/${w.id}/channels`);
+  const ids = [];
+  for (let i = 0; i < 103; i++) {
+    const m = await q.api('POST', `/channels/${c.id}/messages`, { body: `모음 ${i} <@${p.id}>` });
+    ids.unshift(m.id);
+    await p.api('PUT', `/messages/${m.id}/save`, { value: true }, 204);
+    await p.api('PUT', `/messages/${m.id}/pin`, { value: true });
+    await q.api('POST', `/channels/${c.id}/messages`, { body: 're', parent_id: m.id });
+  }
+  const W = `/workspaces/${w.id}`;
+  for (const [who, path, time] of [
+    [p, `${W}/saved?`, 'created_at'], [p, `${W}/mentions?`, 'created_at'], [q, `${W}/threads?`, 'last_reply_at'],
+    [p, `/channels/${c.id}/pins?`, 'created_at'], [p, `${W}/search?q=${encodeURIComponent('모음')}&`, 'created_at'],
+  ]) {
+    const first = await who.api('GET', path);
+    const rest = await who.api('GET', `${path}before=${encodeURIComponent(first.at(-1)[time])}`);
+    assert.deepEqual([...first, ...rest].map((m) => m.id), ids, path);
+    assert.equal(first.length, 100, path);
+  }
+  assert.deepEqual((await p.api('GET', `${W}/saved/ids`)).sort(), [...ids].sort());
+  assert.deepEqual(await q.api('GET', `${W}/saved/ids`), []);
+  await p.api('GET', `${W}/saved?before=soon`, undefined, 400);
+  await p.api('GET', `${W}/saved?before=9999-12-31T23:59:59-23:59`, undefined, 400);
+
+  const live = connect(q.token);
+  await live.next((e) => e.type === 'ready');
+  await p.api('PATCH', `/channels/${c.id}`, { name: 'New Name', topic: '주제' });
+  const e = await live.next((x) => x.type === 'channel_renamed');
+  assert.deepEqual([e.channel_id, e.name, e.topic], [c.id, 'new-name', '주제']);
+  live.ws.close();
+});
+
 test('password reset signs out every device', async () => {
   const p = await person('Reset');
   const live = connect(p.token);
@@ -677,7 +714,7 @@ test('every route refuses outsiders', async () => {
     ['POST', `${W}/reminders`, { body: 'x', remind_at: at }], ['GET', `${W}/channels`],
     ['POST', `${W}/channels`, { name: 'x' }], ['GET', `${W}/channels/browse`],
     ['POST', `${W}/dms`, { user_ids: [] }], ['GET', `${W}/search?q=x`], ['GET', `${W}/mentions`],
-    ['GET', `${W}/threads`], ['GET', `${W}/saved`], ['PUT', `${W}/ai`, { value: true }],
+    ['GET', `${W}/threads`], ['GET', `${W}/saved`], ['GET', `${W}/saved/ids`], ['PUT', `${W}/ai`, { value: true }],
     ['POST', `${W}/ask`, { question: 'x', ...here }], ['POST', `${W}/export`],
   ];
   // Bob is in the workspace but not in the private channel.
@@ -979,7 +1016,8 @@ test('deleting an account erases the person and keeps the conversation', async (
   const alone = await gone.api('POST', '/workspaces', { name: 'Alone' });
   const [mine] = await gone.api('GET', `/workspaces/${alone.id}/channels`);
   const kept = (await gone.api('POST', '/files', png(8, 8))).id;
-  await gone.api('POST', `/channels/${mine.id}/messages`, { body: 'x', file_ids: [kept] });
+  const first = await gone.api('POST', `/channels/${mine.id}/messages`, { body: 'x' });
+  await gone.api('POST', `/channels/${mine.id}/messages`, { body: 'x', file_ids: [kept], parent_id: first.id });
   const shared = await gone.api('POST', '/workspaces', { name: 'Shared' });
   await bob.api('POST', '/workspaces/join', { invite_code: shared.invite_code });
 
@@ -1001,7 +1039,9 @@ test('deleting an account erases the person and keeps the conversation', async (
   assert.ok(!JSON.stringify(left).includes(gone.email));
   assert.equal((await ann.api('GET', `/channels/${general.id}/messages`)).find((x) => x.id === m.id).body, '남는 글');
   const count = (sql) => +execFileSync('psql', [process.env.DATABASE_URL, '-Atc', `SELECT count(*) FROM ${sql}`]);
-  assert.equal(count(`workspaces WHERE id = '${alone.id}'`), 0);
+  await ann.api('POST', '/workspaces/join', { invite_code: alone.invite_code }, 400);
+  await until(() => count(`workspaces WHERE id = '${alone.id}'`) === 0, 'content deleted', 300);
+  assert.equal(count(`messages WHERE channel_id = '${mine.id}'`), 0);
   assert.equal(count(`files WHERE id = '${kept}'`), 0);
   assert.equal(count(`users WHERE email = '${gone.email}'`), 0);
   await call(null, 'POST', '/auth/register', { email: gone.email, password: 'password123', display_name: 'New' });

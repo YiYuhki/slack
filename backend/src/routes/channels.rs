@@ -3,7 +3,6 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -13,6 +12,7 @@ use super::{
 };
 use crate::{
     auth::AuthUser,
+    clock::Moment,
     error::{bad, AppError, AppResult},
     AppState,
 };
@@ -25,7 +25,7 @@ pub struct Channel {
     topic: String,
     is_default: bool,
     starred: bool,
-    last_read_at: DateTime<Utc>,
+    last_read_at: Moment,
     notify: String,
     call_user_ids: Vec<Uuid>,
     unread_count: i64,
@@ -199,15 +199,18 @@ pub async fn update(
     if access.kind == "dm" {
         return Err(bad("다이렉트 메시지는 수정할 수 없습니다"));
     }
+    let (name, topic) = (normalize_name(&req.name)?, check_topic(&req.topic)?);
     sqlx::query("UPDATE channels SET name = $2, topic = $3 WHERE id = $1")
         .bind(id)
-        .bind(normalize_name(&req.name)?)
-        .bind(check_topic(&req.topic)?)
+        .bind(&name)
+        .bind(topic)
         .execute(&st.db)
         .await
         .map_err(name_taken)?;
-    st.emit_channel(id, json!({ "type": "channels_changed" }))
-        .await?;
+    let event = json!({
+        "type": "channel_renamed", "channel_id": id, "name": name, "topic": topic,
+    });
+    st.emit_channel(id, event).await?;
     load(&st, access.workspace_id, user, id).await
 }
 

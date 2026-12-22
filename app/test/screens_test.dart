@@ -1,4 +1,6 @@
+import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -9,6 +11,7 @@ import 'package:maru/main.dart';
 import 'package:maru/models.dart';
 import 'package:maru/screens/home.dart';
 import 'package:maru/store.dart';
+import 'package:maru/widgets/composer.dart';
 import 'package:maru/widgets/dialogs.dart';
 import 'package:maru/widgets/emoji_picker.dart';
 import 'package:maru/widgets/poll.dart';
@@ -18,13 +21,30 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fake_server.dart';
 
-Future<Store> _open(WidgetTester tester, Size size, MockClientHandler server) async {
+class _SlowUploads extends Api {
+  _SlowUploads(MockClientHandler server) : super(client: MockClient(server));
+  final done = Completer<Attachment>();
+
+  @override
+  Future<Attachment> upload(
+    String name,
+    Uint8List bytes, {
+    void Function(double fraction)? onProgress,
+  }) => done.future;
+}
+
+Future<Store> _open(
+  WidgetTester tester,
+  Size size,
+  MockClientHandler server, {
+  Api? api,
+}) async {
   tester.view.physicalSize = size;
   tester.view.devicePixelRatio = 1;
   tester.view.viewInsets = FakeViewPadding.zero;
   addTearDown(tester.view.reset);
   SharedPreferences.setMockInitialValues({'token': 't'});
-  final store = Store(api: Api(client: MockClient(server)))..boot();
+  final store = Store(api: api ?? Api(client: MockClient(server)))..boot();
   await tester.pumpWidget(MaruApp(store: store));
   await _settle(tester);
   return store;
@@ -124,6 +144,85 @@ void main() {
     expect(store.threadComplete, isTrue);
     expect([store.thread![1].body, store.thread!.length], ['답글 0', 451]);
     expect(find.text('답글 100'), findsOneWidget, reason: 'must not move');
+    await _close(tester, store);
+  });
+
+  testWidgets('files of a draft wait while another conversation is open', (tester) async {
+    Future<http.Response> server(http.Request req) async {
+      final res = await fakeServer(req);
+      if (!req.url.path.endsWith('/channels')) return res;
+      final [channel as Map] = jsonDecode(utf8.decode(res.bodyBytes));
+      return _json([
+        channel,
+        {...channel, 'id': 'c2', 'name': '둘째'},
+      ]);
+    }
+
+    final api = _SlowUploads(server);
+    final store = await _open(tester, const Size(1280, 800), server, api: api);
+    await store.openChannel('c1');
+    await _settle(tester);
+    ComposerState composer() => tester.state(find.byType(Composer));
+    composer().addFiles([(name: 'a.txt', bytes: Uint8List(3))]);
+    await _settle(tester);
+    expect(find.text('a.txt'), findsOneWidget);
+    await store.openChannel('c2');
+    await _settle(tester);
+    expect(find.text('a.txt'), findsNothing);
+    api.done.complete(
+      Attachment.fromJson({
+        'id': 'f9',
+        'filename': 'a.txt',
+        'content_type': 'text/plain',
+        'size': 3,
+      }),
+    );
+    await _settle(tester);
+    await store.openChannel('c1');
+    await _settle(tester);
+    expect(find.text('a.txt'), findsOneWidget);
+    expect(store.uploads['c1|null']!.files.single.file!.id, 'f9');
+    await _close(tester, store);
+    expect(store.uploads, isEmpty);
+  });
+
+  testWidgets('older saved messages can be loaded', (tester) async {
+    final asked = <String?>[];
+    Json saved(int i) => {
+      ...message(i),
+      'created_at': DateTime.utc(
+        2026,
+        1,
+        2,
+      ).subtract(Duration(minutes: i)).toIso8601String(),
+    };
+    final store = await _open(tester, const Size(360, 640), (req) async {
+      if (!req.url.path.endsWith('/saved')) return fakeServer(req);
+      asked.add(req.url.queryParameters['before']);
+      // The first of the second page was the last of the page before.
+      return _json([
+        if (asked.length == 1)
+          for (var i = 0; i < 100; i++) saved(i),
+        if (asked.length == 2)
+          for (var i = 99; i < 130; i++) saved(i),
+      ]);
+    });
+    store.openFeed(FeedKind.saved);
+    await _settle(tester);
+    await tester.scrollUntilVisible(
+      find.text('이전 메시지 보기'),
+      2000,
+      scrollable: find.byType(Scrollable).last,
+      maxScrolls: 100,
+    );
+    await tester.tap(find.text('이전 메시지 보기'));
+    await _settle(tester);
+    expect(asked, [null, '2026-01-01T22:21:00.001Z']);
+    expect(
+      [for (final m in store.feed!.items!) m.id],
+      [for (var i = 0; i < 130; i++) 'm$i'],
+    );
+    expect(find.text('이전 메시지 보기'), findsNothing);
     await _close(tester, store);
   });
 

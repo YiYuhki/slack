@@ -22,6 +22,30 @@ class Feed {
   /// What the AI said; [items] are the messages it is based on.
   String? answer;
   List<Message>? items;
+
+  /// Whether [items] has everything, or only the latest.
+  bool complete = true, loading = false;
+}
+
+/// A file added to a message that is not sent yet.
+class Upload {
+  Upload(this.name, this.bytes);
+  final String name;
+  final Uint8List bytes;
+  double progress = 0;
+
+  /// Set once the server has it.
+  Attachment? file;
+}
+
+/// The files of one draft. They keep uploading while another conversation is open.
+class Uploads extends ChangeNotifier {
+  final files = <Upload>[];
+
+  void change(VoidCallback f) {
+    f();
+    notifyListeners();
+  }
 }
 
 class SearchQuery {
@@ -37,6 +61,16 @@ class SearchQuery {
   final String? from, channel;
   final DateTime? after, before;
   final bool hasFile;
+
+  /// The same search, but only what is older.
+  SearchQuery until(DateTime time) => SearchQuery(
+    text: text,
+    from: from,
+    channel: channel,
+    after: after,
+    before: time,
+    hasFile: hasFile,
+  );
 
   String get params => Uri(
     queryParameters: {
@@ -108,6 +142,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
 
   final Map<String, History> _histories = {};
   final Map<String, String> drafts = {};
+  final Map<String, Uploads> uploads = {};
 
   /// Message id -> the text translated and its translation.
   final Map<String, ({String of, String text})> _translations = {};
@@ -253,6 +288,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     offline = false;
     workspaces = [];
     drafts.clear();
+    uploads.clear();
     _files.clear();
     _resetWorkspace();
     final prefs = await SharedPreferences.getInstance();
@@ -394,8 +430,8 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _reloadSaved() async {
     final w = workspace;
     if (w == null) return;
-    final list = listOf(await api.get('/workspaces/${w.id}/saved'), Message.fromJson);
-    if (workspace?.id == w.id) savedIds = {for (final m in list) m.id};
+    final ids = List<String>.from(await api.get('/workspaces/${w.id}/saved/ids'));
+    if (workspace?.id == w.id) savedIds = ids.toSet();
   }
 
   Future<void> reloadEmoji() async {
@@ -542,7 +578,35 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     };
     await _show(f, () async {
       f.items = listOf(await api.get(f.path), Message.fromJson);
+      f.complete = f.items!.length < _feedPage;
     });
+  }
+
+  static const _feedPage = 100;
+
+  Future<void> loadOlderInFeed(Feed f) async {
+    final last = f.items?.lastOrNull;
+    if (last == null || f.complete || f.loading) return;
+    f.loading = true;
+    notifyListeners();
+    await attempt(() async {
+      final time = f.kind == FeedKind.threads ? last.lastReplyAt! : last.createdAt;
+      // Browsers know no microseconds. Asking from a little later repeats some instead of
+      // missing any.
+      final before = time.add(const Duration(milliseconds: 1));
+      final path = switch (f.search) {
+        final q? => '$_ws/search?${q.until(before).params}',
+        null => '${f.path}?before=${before.toUtc().toIso8601String()}',
+      };
+      final page = listOf(await api.get(path), Message.fromJson);
+      final known = {for (final m in f.items!) m.id};
+      final older = [...page.where((m) => !known.contains(m.id))];
+      f
+        ..items = [...f.items!, ...older]
+        ..complete = page.length < _feedPage || older.isEmpty;
+    });
+    f.loading = false;
+    notifyListeners();
   }
 
   Future<void> openAnswer(String question) async {
@@ -919,8 +983,13 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
       _openResult(api.post('$_ws/dms', {'user_ids': userIds}));
 
   Future<void> updateChannel(Channel c, String name, String topic) async {
-    await api.patch('/channels/${c.id}', {'name': name, 'topic': topic});
-    await reloadChannels();
+    final now = Channel.fromJson(
+      await api.patch('/channels/${c.id}', {'name': name, 'topic': topic}),
+    );
+    channelById(c.id)
+      ?..name = now.name
+      ..topic = now.topic;
+    notifyListeners();
   }
 
   Future<void> leaveChannel(Channel c) async {
@@ -1033,6 +1102,10 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
           workspaceId: e['reminder']['workspace_id'],
           always: true,
         );
+      case 'channel_renamed':
+        channelById(e['channel_id'])
+          ?..name = e['name']
+          ..topic = e['topic'];
       case 'channels_changed':
         attempt(reloadChannels);
       case 'profile_changed':

@@ -13,6 +13,7 @@ use std::net::SocketAddr;
 use uuid::Uuid;
 
 use crate::{
+    clock::Moment,
     error::{AppError, AppResult},
     AppState,
 };
@@ -35,7 +36,7 @@ pub async fn create_token(st: &AppState, user: Uuid) -> AppResult<String> {
         .bind(user)
         .fetch_one(&st.db)
         .await?;
-    let exp = (chrono::Utc::now() + chrono::Duration::days(TOKEN_DAYS)).timestamp();
+    let exp = (Moment::now() + time::Duration::days(TOKEN_DAYS)).unix();
     let key = EncodingKey::from_secret(st.cfg.jwt_secret.as_bytes());
     encode(
         &Header::default(),

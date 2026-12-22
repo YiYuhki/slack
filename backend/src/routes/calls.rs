@@ -12,6 +12,7 @@ use uuid::Uuid;
 use super::{messages::limit_writes, require_member};
 use crate::{
     auth::AuthUser,
+    clock::Moment,
     error::{AppError, AppResult},
     push, AppState,
 };
@@ -44,7 +45,7 @@ pub async fn join(
     .bind(channel)
     .fetch_one(&st.db)
     .await?;
-    let now = chrono::Utc::now().timestamp();
+    let now = Moment::now().unix();
     // Short-lived: it is only needed to connect, not to stay connected.
     let claims = json!({
         "iss": lk.key,
@@ -158,7 +159,7 @@ async fn room_service(
     room: Option<&str>,
 ) -> AppResult<Value> {
     let lk = st.cfg.livekit.as_ref().ok_or(AppError::NotFound)?;
-    let now = chrono::Utc::now().timestamp();
+    let now = Moment::now().unix();
     let grant = match room {
         Some(room) => json!({ "roomAdmin": true, "room": room }),
         None => json!({ "roomList": true }),

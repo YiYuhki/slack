@@ -1,5 +1,6 @@
 mod ai;
 mod auth;
+mod clock;
 mod config;
 mod error;
 mod jobs;
@@ -60,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
     tokio::spawn(live::listen(state.clone(), listener));
     tokio::spawn(live::announce_presence(state.clone()));
     tokio::spawn(jobs::run(state.clone()));
+    tokio::spawn(jobs::clean_up(state.clone()));
     tokio::spawn(routes::calls::guard(state.clone()));
 
     // Auth uses a bearer header, never cookies, so a permissive CORS policy is safe.

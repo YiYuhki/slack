@@ -54,9 +54,17 @@ class FeedView extends StatelessWidget {
               ? Center(child: Text(_empty(feed.kind)))
               : ListView.separated(
                   padding: const EdgeInsets.all(12),
-                  itemCount: items.length,
+                  itemCount: items.length + (feed.complete ? 0 : 1),
                   separatorBuilder: (_, _) => const SizedBox(height: 8),
                   itemBuilder: (_, i) {
+                    if (i == items.length) {
+                      return Center(
+                        child: TextButton(
+                          onPressed: feed.loading ? null : () => s.loadOlderInFeed(feed),
+                          child: const Text('이전 메시지 보기'),
+                        ),
+                      );
+                    }
                     final m = items[i];
                     final c = s.channelById(m.channelId);
                     final where = c == null ? '' : '${c.isDm ? '' : '#'}${s.titleOf(c)}';

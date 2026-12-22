@@ -10,7 +10,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::{Datelike, Timelike, Utc};
 use futures_util::{stream, AsyncWriteExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::DuplexStream;
@@ -20,6 +19,7 @@ use uuid::Uuid;
 use super::{messages, role_of, users::random_token, workspaces};
 use crate::{
     auth::{self, throttle, AuthUser},
+    clock::Moment,
     error::{AppError, AppResult},
     AppState,
 };
@@ -99,14 +99,14 @@ fn entry(name: String) -> ZipEntryBuilder {
 }
 
 fn compressed(name: String, how: Compression) -> ZipEntryBuilder {
-    let now = Utc::now();
+    let now = Moment::now().0;
     let date = ZipDateTimeBuilder::new()
         .year(now.year())
-        .month(now.month())
-        .day(now.day())
-        .hour(now.hour())
-        .minute(now.minute())
-        .second(now.second());
+        .month(u8::from(now.month()).into())
+        .day(now.day().into())
+        .hour(now.hour().into())
+        .minute(now.minute().into())
+        .second(now.second().into());
     ZipEntryBuilder::new(name.into(), how).last_modification_date(date.build())
 }
 
@@ -118,7 +118,7 @@ async fn write(st: &AppState, ws: Uuid, user: Uuid, out: DuplexStream) -> anyhow
         .await?;
     let about = json!({
         "name": name,
-        "exported_at": Utc::now(),
+        "exported_at": Moment::now(),
         "members": workspaces::load_members(st, ws, None).await?,
     });
     zip.write_entry_whole(

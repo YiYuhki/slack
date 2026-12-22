@@ -23,6 +23,77 @@ pub async fn run(st: AppState) {
     }
 }
 
+/// Deletes workspaces that nobody is in any more, bit by bit so as not to hold others up.
+pub async fn clean_up(st: AppState) {
+    let mut tick = tokio::time::interval(Duration::from_secs(10));
+    loop {
+        tick.tick().await;
+        while match delete_abandoned(&st).await {
+            Ok(more) => more,
+            Err(e) => {
+                tracing::error!("deleting a workspace: {e}");
+                false
+            }
+        } {}
+    }
+}
+
+async fn delete_abandoned(st: &AppState) -> AppResult<bool> {
+    let mut tx = st.db.begin().await?;
+    let ws: Option<Uuid> = sqlx::query_scalar(
+        "SELECT id FROM workspaces w
+         WHERE NOT EXISTS (SELECT 1 FROM workspace_members WHERE workspace_id = w.id)
+         LIMIT 1 FOR UPDATE SKIP LOCKED",
+    )
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(ws) = ws else {
+        return Ok(false);
+    };
+    let mut files: Vec<Uuid> = vec![];
+    let messages: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT m.id FROM channels c CROSS JOIN LATERAL
+             (SELECT id FROM messages WHERE channel_id = c.id LIMIT 1000) m
+         WHERE c.workspace_id = $1 LIMIT 1000",
+    )
+    .bind(ws)
+    .fetch_all(&mut *tx)
+    .await?;
+    if messages.is_empty() {
+        files = sqlx::query_scalar(
+            "DELETE FROM files WHERE id IN
+                 (SELECT file_id FROM custom_emoji WHERE workspace_id = $1) RETURNING id",
+        )
+        .bind(ws)
+        .fetch_all(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM workspaces WHERE id = $1")
+            .bind(ws)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        // Replies go along with the first message of their thread.
+        files.extend(
+            sqlx::query_scalar::<_, Uuid>(
+                "DELETE FROM files WHERE message_id = ANY($1) OR message_id IN
+                     (SELECT id FROM messages WHERE parent_id = ANY($1)) RETURNING id",
+            )
+            .bind(&messages)
+            .fetch_all(&mut *tx)
+            .await?,
+        );
+        sqlx::query("DELETE FROM messages WHERE id = ANY($1)")
+            .bind(&messages)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    for file in files {
+        files::remove_from_disk(st, file).await;
+    }
+    Ok(true)
+}
+
 async fn once(st: &AppState, n: u32) -> AppResult<()> {
     while send_scheduled(st).await? {}
     while deliver_reminder(st).await? {}

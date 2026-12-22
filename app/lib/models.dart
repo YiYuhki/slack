@@ -84,8 +84,9 @@ class Channel {
       mentions = j['mention_count'],
       dmUserIds = List<String>.from(j['dm_user_ids']);
 
-  final String id, kind, topic;
-  final String? name;
+  final String id, kind;
+  String topic;
+  String? name;
   final bool isDefault, starred;
   final List<String> dmUserIds;
 

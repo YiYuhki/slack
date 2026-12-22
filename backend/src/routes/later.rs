@@ -4,7 +4,6 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -15,13 +14,14 @@ use super::{
 };
 use crate::{
     auth::AuthUser,
+    clock::Moment,
     error::{bad, AppError, AppResult},
     AppState,
 };
 
-fn check_time(at: DateTime<Utc>) -> AppResult<()> {
-    let now = Utc::now();
-    if at < now || at > now + Duration::days(366) {
+fn check_time(at: Moment) -> AppResult<()> {
+    let now = Moment::now();
+    if at < now || at > now + time::Duration::days(366) {
         return Err(bad("지금부터 1년 이내의 시각을 선택해 주세요"));
     }
     Ok(())
@@ -33,14 +33,14 @@ pub struct Scheduled {
     channel_id: Uuid,
     parent_id: Option<Uuid>,
     body: String,
-    send_at: DateTime<Utc>,
+    send_at: Moment,
 }
 
 #[derive(Deserialize)]
 pub struct NewScheduled {
     body: String,
     parent_id: Option<Uuid>,
-    send_at: DateTime<Utc>,
+    send_at: Moment,
 }
 
 pub async fn schedule(
@@ -134,7 +134,7 @@ pub struct Reminder {
     /// Set when that message is a reply.
     parent_id: Option<Uuid>,
     pub body: String,
-    pub remind_at: DateTime<Utc>,
+    pub remind_at: Moment,
     pub delivered: bool,
 }
 
@@ -155,7 +155,7 @@ impl Reminder {
 pub struct NewReminder {
     message_id: Option<Uuid>,
     body: String,
-    remind_at: DateTime<Utc>,
+    remind_at: Moment,
 }
 
 pub async fn remind(

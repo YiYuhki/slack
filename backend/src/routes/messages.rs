@@ -5,7 +5,6 @@ use axum::{
     http::StatusCode,
     Json,
 };
-use chrono::{DateTime, Utc};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,6 +16,7 @@ use super::{
 };
 use crate::{
     auth::{throttle, AuthUser},
+    clock::Moment,
     error::{bad, AppError, AppResult},
     net, push, AppState,
 };
@@ -66,9 +66,9 @@ pub struct Message {
     pinned: bool,
     deleted: bool,
     reply_count: i32,
-    last_reply_at: Option<DateTime<Utc>>,
-    created_at: DateTime<Utc>,
-    edited_at: Option<DateTime<Utc>>,
+    last_reply_at: Option<Moment>,
+    created_at: Moment,
+    edited_at: Option<Moment>,
     #[sqlx(skip)]
     reactions: Vec<Reaction>,
     #[sqlx(skip)]
@@ -941,29 +941,46 @@ pub async fn pins(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     Path(channel): Path<Uuid>,
+    Query(page): Query<Earlier>,
 ) -> AppResult<Json<Vec<Message>>> {
     channel_access(&st.db, channel, user).await?;
     let rows = sqlx::query_as(
-        "SELECT * FROM messages WHERE channel_id = $1 AND pinned ORDER BY created_at DESC LIMIT 100",
+        "SELECT * FROM messages WHERE channel_id = $1 AND pinned
+           AND ($2::timestamptz IS NULL OR created_at < $2)
+         ORDER BY created_at DESC LIMIT 100",
     )
     .bind(channel)
+    .bind(page.before)
     .fetch_all(&st.db)
     .await?;
     Ok(Json(hydrate(&st.db, rows).await?))
 }
 
-/// Messages in the caller's channels of one workspace, narrowed by `filter` (uses `$2` = user).
+/// Lists come 100 at a time, latest first. The next page is what was before the last one's time.
+#[derive(Deserialize)]
+pub struct Earlier {
+    before: Option<Moment>,
+}
+
+/// Messages in the caller's channels of one workspace, narrowed by `filter` (uses `$2` = user)
+/// and sorted by the time in the column `by`.
 async fn collect(
     st: &AppState,
     ws: Uuid,
     user: Uuid,
+    page: Earlier,
+    by: &str,
     filter: &str,
 ) -> AppResult<Json<Vec<Message>>> {
     require_workspace(&st.db, ws, user).await?;
-    let sql = format!("{COLLECT} AND {filter} LIMIT 100");
+    let sql = format!(
+        "{COLLECT} AND {filter} AND ($3::timestamptz IS NULL OR m.{by} < $3)
+         ORDER BY m.{by} DESC LIMIT 100"
+    );
     let rows = sqlx::query_as(&sql)
         .bind(ws)
         .bind(user)
+        .bind(page.before)
         .fetch_all(&st.db)
         .await?;
     Ok(Json(hydrate(&st.db, rows).await?))
@@ -980,8 +997,8 @@ pub struct Search {
     q: String,
     pub from: Option<Uuid>,
     pub channel: Option<Uuid>,
-    pub after: Option<DateTime<Utc>>,
-    pub before: Option<DateTime<Utc>>,
+    pub after: Option<Moment>,
+    pub before: Option<Moment>,
     #[serde(default)]
     has_file: bool,
 }
@@ -1020,7 +1037,7 @@ pub async fn matches(
     ws: Uuid,
     user: Uuid,
     req: &Search,
-) -> AppResult<Vec<(Uuid, DateTime<Utc>)>> {
+) -> AppResult<Vec<(Uuid, Moment)>> {
     let q = req.q.trim();
     let pattern = (!q.is_empty()).then(|| format!("%{}%", escape_like(q)));
     let in_files = "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id";
@@ -1085,35 +1102,53 @@ pub async fn mentions(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     Path(ws): Path<Uuid>,
+    Query(page): Query<Earlier>,
 ) -> AppResult<Json<Vec<Message>>> {
     let filter = "EXISTS
-        (SELECT 1 FROM mentions n WHERE n.message_id = m.id AND n.user_id = $2)
-        ORDER BY m.created_at DESC";
-    collect(&st, ws, user, filter).await
+        (SELECT 1 FROM mentions n WHERE n.message_id = m.id AND n.user_id = $2)";
+    collect(&st, ws, user, page, "created_at", filter).await
 }
 
 pub async fn threads(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     Path(ws): Path<Uuid>,
+    Query(page): Query<Earlier>,
 ) -> AppResult<Json<Vec<Message>>> {
     // Starts from the caller's own messages, of which there are far fewer than threads.
     let filter = "m.reply_count > 0 AND m.id IN
         (SELECT coalesce(r.parent_id, r.id) FROM messages r WHERE r.user_id = $2 AND NOT r.deleted
-           AND (r.parent_id IS NOT NULL OR r.reply_count > 0))
-        ORDER BY m.last_reply_at DESC";
-    collect(&st, ws, user, filter).await
+           AND (r.parent_id IS NOT NULL OR r.reply_count > 0))";
+    collect(&st, ws, user, page, "last_reply_at", filter).await
 }
 
 pub async fn saved(
     State(st): State<AppState>,
     AuthUser(user): AuthUser,
     Path(ws): Path<Uuid>,
+    Query(page): Query<Earlier>,
 ) -> AppResult<Json<Vec<Message>>> {
     let filter = "EXISTS
-        (SELECT 1 FROM saved_items s WHERE s.message_id = m.id AND s.user_id = $2)
-        ORDER BY m.created_at DESC";
-    collect(&st, ws, user, filter).await
+        (SELECT 1 FROM saved_items s WHERE s.message_id = m.id AND s.user_id = $2)";
+    collect(&st, ws, user, page, "created_at", filter).await
+}
+
+/// All of them, to mark saved messages wherever they are shown.
+pub async fn saved_ids(
+    State(st): State<AppState>,
+    AuthUser(user): AuthUser,
+    Path(ws): Path<Uuid>,
+) -> AppResult<Json<Vec<Uuid>>> {
+    require_workspace(&st.db, ws, user).await?;
+    let ids = sqlx::query_scalar(
+        "SELECT s.message_id FROM saved_items s JOIN messages m ON m.id = s.message_id
+         JOIN channels c ON c.id = m.channel_id WHERE s.user_id = $1 AND c.workspace_id = $2",
+    )
+    .bind(user)
+    .bind(ws)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(Json(ids))
 }
 
 #[cfg(test)]

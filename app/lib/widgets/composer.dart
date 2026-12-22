@@ -16,16 +16,6 @@ import 'later.dart';
 import 'poll.dart';
 import 'voice.dart';
 
-class _Upload {
-  _Upload(this.name, this.bytes);
-  final String name;
-  final Uint8List bytes;
-  double progress = 0;
-
-  /// Set once the server has it.
-  Attachment? file;
-}
-
 /// Message input with mention completion. Also used, with [editing], to edit in place.
 class Composer extends StatefulWidget {
   const Composer({
@@ -51,7 +41,7 @@ class ComposerState extends State<Composer> {
   late final Store _store = context.read<Store>();
   late final TextEditingController _text;
   final _focus = FocusNode();
-  final _files = <_Upload>[];
+  late final Uploads _uploads;
   late final void Function() _stopListening;
   final _picked = <String, String>{};
   bool _broadcast = false, _busy = false, _recording = false;
@@ -60,6 +50,8 @@ class ComposerState extends State<Composer> {
   bool _enterInComposition = false;
   List<(String name, String? id)> _suggestions = [];
   int _highlight = 0;
+
+  List<Upload> get _files => _uploads.files;
 
   String get _draftKey => '${widget.channelId}|${widget.parentId}';
 
@@ -75,14 +67,21 @@ class ComposerState extends State<Composer> {
     _text = TextEditingController(
       text: edited == null ? _store.drafts[_draftKey] : _store.plain(edited),
     )..addListener(_onText);
+    _uploads = edited == null
+        ? _store.uploads.putIfAbsent(_draftKey, Uploads.new)
+        : Uploads();
+    _uploads.addListener(_onUploads);
     _focus.onKeyEvent = _onKey;
     _stopListening = listenForPastedFiles((files) {
       if (_focus.hasFocus) addFiles(files);
     });
   }
 
+  void _onUploads() => setState(() {});
+
   @override
   void dispose() {
+    _uploads.removeListener(_onUploads);
     if (widget.editing == null) _store.drafts[_draftKey] = _text.text;
     _stopListening();
     _text.dispose();
@@ -215,25 +214,23 @@ class ComposerState extends State<Composer> {
     final uploads = [
       for (final f in files)
         if (f.bytes case final bytes? when bytes.length <= maxUpload)
-          _Upload(f.name, bytes),
+          Upload(f.name, bytes),
     ];
     if (uploads.length < files.length) {
       _store.notices.add('${maxUpload >> 20}MB가 넘는 파일은 첨부할 수 없습니다');
     }
-    setState(() => _files.addAll(uploads));
+    _uploads.change(() => _files.addAll(uploads));
     _focus.requestFocus();
     for (final u in uploads) {
+      if (!_files.contains(u)) continue; // removed again
       final ok = await _store.attempt(() async {
         u.file = await _store.api.upload(
           u.name,
           u.bytes,
-          onProgress: (p) {
-            if (mounted) setState(() => u.progress = p);
-          },
+          onProgress: (p) => _uploads.change(() => u.progress = p),
         );
       });
-      if (!mounted) return;
-      setState(() {
+      _uploads.change(() {
         if (!ok) _files.remove(u);
       });
     }
@@ -280,7 +277,7 @@ class ComposerState extends State<Composer> {
     }
     // Clear first so typing can continue; restore the text if sending fails.
     _text.clear();
-    setState(_files.clear);
+    _uploads.change(_files.clear);
     final ok = await _store.attempt(
       () => _store.send(
         widget.channelId,
@@ -292,12 +289,14 @@ class ComposerState extends State<Composer> {
     );
     _busy = false;
     if (!mounted) {
-      if (!ok) _store.drafts[_draftKey] = raw;
+      if (ok) return;
+      _store.drafts[_draftKey] = [raw, ?_store.drafts[_draftKey]].join('\n').trimRight();
+      _uploads.change(() => _files.insertAll(0, files));
       return;
     }
     if (!ok) {
       _text.text = _text.text.isEmpty ? raw : '$raw\n${_text.text}';
-      setState(() => _files.insertAll(0, files));
+      _uploads.change(() => _files.insertAll(0, files));
     } else if (_broadcast) {
       setState(() => _broadcast = false); // meant for that one reply
     }
@@ -359,7 +358,7 @@ class ComposerState extends State<Composer> {
                               ? Image.memory(f.bytes, fit: BoxFit.cover, cacheHeight: 96)
                               : const Icon(Icons.insert_drive_file_outlined),
                           label: Text(f.name),
-                          onDeleted: () => setState(() => _files.remove(f)),
+                          onDeleted: () => _uploads.change(() => _files.remove(f)),
                         ),
                     ],
                   ),
