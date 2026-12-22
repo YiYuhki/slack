@@ -4,6 +4,7 @@ import 'package:provider/provider.dart';
 import '../format.dart';
 import '../store.dart';
 import 'dialogs.dart';
+import 'common.dart';
 
 /// "보낸 사람: 철수 · 파일 있음", for the header of the results.
 String describeSearch(Store s, SearchQuery q) => [
@@ -43,7 +44,7 @@ class _SearchFiltersState extends State<_SearchFilters> {
   }
 
   void _search() {
-    Navigator.pop(context);
+    close(context);
     context.read<Store>().openFeed(
       FeedKind.search,
       search: SearchQuery(
@@ -162,7 +163,7 @@ class _SearchFiltersState extends State<_SearchFilters> {
         ),
       ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('취소')),
+        TextButton(onPressed: () => close(context), child: const Text('취소')),
         FilledButton(onPressed: _search, child: const Text('검색')),
       ],
     );

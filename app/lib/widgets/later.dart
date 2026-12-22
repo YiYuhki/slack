@@ -5,6 +5,7 @@ import '../format.dart';
 import '../models.dart';
 import '../store.dart';
 import 'dialogs.dart';
+import 'common.dart';
 
 /// Asks for a moment in the future.
 Future<DateTime?> pickMoment(BuildContext context, String title) {
@@ -23,10 +24,7 @@ Future<DateTime?> pickMoment(BuildContext context, String title) {
       title: Text(title),
       children: [
         for (final (label, at) in options)
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, at),
-            child: Text(label),
-          ),
+          SimpleDialogOption(onPressed: () => close(context, at), child: Text(label)),
         SimpleDialogOption(
           onPressed: () async {
             final day = await showDatePicker(
@@ -40,7 +38,7 @@ Future<DateTime?> pickMoment(BuildContext context, String title) {
               initialTime: TimeOfDay.fromDateTime(now.add(const Duration(hours: 1))),
             );
             if (time == null || !context.mounted) return;
-            Navigator.pop(
+            close(
               context,
               DateTime(day.year, day.month, day.day, time.hour, time.minute),
             );
@@ -128,7 +126,7 @@ void showLater(BuildContext context) {
           onTap: r.messageId == null
               ? null
               : () {
-                  Navigator.pop(context);
+                  close(context);
                   s.openMessage(r.channelId!, r.messageId!, parentId: r.parentId);
                 },
         );

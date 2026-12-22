@@ -8,6 +8,15 @@ import '../models.dart';
 import '../store.dart';
 import '../theme.dart';
 
+/// Closes the dialog or screen that [context] is in, unless that has happened already: an answer
+/// may come in just after it was dismissed, and a plain pop would then close what is below.
+void close<T>(BuildContext context, [T? result]) {
+  final route = ModalRoute.of(context);
+  if (route == null || !route.isActive) return;
+  if (route.isCurrent) return Navigator.pop(context, result);
+  Navigator.of(context).removeRoute(route, result);
+}
+
 class Avatar extends StatelessWidget {
   const Avatar(this.userId, {super.key, this.size = 36, this.presence = false});
   final String userId;

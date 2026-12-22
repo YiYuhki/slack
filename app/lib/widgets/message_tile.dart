@@ -98,7 +98,7 @@ class _MessageTileState extends State<MessageTile> {
               leading: Icon(icon),
               title: Text(label),
               onTap: () {
-                Navigator.pop(sheet);
+                close(sheet);
                 run();
               },
             ),

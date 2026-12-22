@@ -121,11 +121,15 @@ class _ConversationState extends State<Conversation> {
             ],
           ),
           if (callers.isNotEmpty && !inThisCall && s.config.calls) _OngoingCall(c),
-          Expanded(child: _Messages(channel: c)),
-          Composer(
-            key: _composer,
-            channelId: c.id,
-            hint: '${c.isDm ? title : '#$title'}에 메시지 보내기',
+          Expanded(
+            child: AboveComposer(
+              composer: Composer(
+                key: _composer,
+                channelId: c.id,
+                hint: '${c.isDm ? title : '#$title'}에 메시지 보내기',
+              ),
+              child: _Messages(channel: c),
+            ),
           ),
         ],
       ),

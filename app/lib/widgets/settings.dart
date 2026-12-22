@@ -6,6 +6,7 @@ import '../format.dart';
 import '../store.dart';
 import 'admin.dart';
 import 'dialogs.dart';
+import 'common.dart';
 
 void showAvatarEditor(BuildContext context) {
   final s = context.read<Store>();
@@ -17,7 +18,7 @@ void showAvatarEditor(BuildContext context) {
         SimpleDialogOption(
           child: const Text('사진 선택'),
           onPressed: () async {
-            Navigator.pop(context);
+            close(context);
             final image = await pickImage(s.notices);
             if (image != null) await s.attempt(() => s.setAvatar(image));
           },
@@ -25,7 +26,7 @@ void showAvatarEditor(BuildContext context) {
         SimpleDialogOption(
           child: const Text('사진 없애기'),
           onPressed: () {
-            Navigator.pop(context);
+            close(context);
             s.attempt(() => s.setAvatar(null));
           },
         ),
@@ -161,9 +162,7 @@ class _NotificationSettings extends StatelessWidget {
           ],
         ),
       ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
-      ],
+      actions: [TextButton(onPressed: () => close(context), child: const Text('닫기'))],
     );
   }
 }

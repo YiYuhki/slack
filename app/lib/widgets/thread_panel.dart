@@ -80,58 +80,61 @@ class _ThreadPanelState extends State<ThreadPanel> {
             ],
           ),
           Expanded(
-            child: root == null
-                ? const Center(child: CircularProgressIndicator())
-                : CustomScrollView(
-                    key: ValueKey(_anchor),
-                    // Reversed, so the newest reply is in view and stays there.
-                    reverse: true,
-                    center: centre,
-                    anchor: at < 0 ? 0 : .3,
-                    slivers: [
-                      SliverList.builder(
-                        itemCount: newer,
-                        itemBuilder: (_, i) => reply(newer - 1 - i),
-                      ),
-                      SliverPadding(
-                        key: centre,
-                        padding: EdgeInsets.only(bottom: at < 0 ? 8 : 0),
-                        sliver: SliverList.builder(
-                          itemCount: replies.length - newer,
-                          itemBuilder: (_, i) => reply(newer + i),
+            child: AboveComposer(
+              composer: root == null || root.deleted
+                  ? null
+                  : Composer(
+                      key: _composer,
+                      channelId: root.channelId,
+                      parentId: root.id,
+                      hint: '답글 남기기',
+                    ),
+              child: root == null
+                  ? const Center(child: CircularProgressIndicator())
+                  : CustomScrollView(
+                      key: ValueKey(_anchor),
+                      // Reversed, so the newest reply is in view and stays there.
+                      reverse: true,
+                      center: centre,
+                      anchor: at < 0 ? 0 : .3,
+                      slivers: [
+                        SliverList.builder(
+                          itemCount: newer,
+                          itemBuilder: (_, i) => reply(newer - 1 - i),
                         ),
-                      ),
-                      SliverList.list(
-                        children: [
-                          if (!s.threadComplete)
-                            TextButton(
-                              onPressed: s.loadOlderReplies,
-                              child: const Text('이전 답글 보기'),
-                            ),
-                          Padding(
-                            padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                            child: Row(
-                              spacing: 10,
-                              children: [
-                                Text('답글 ${root.replyCount}개'),
-                                const Expanded(child: Divider()),
-                              ],
-                            ),
+                        SliverPadding(
+                          key: centre,
+                          padding: EdgeInsets.only(bottom: at < 0 ? 8 : 0),
+                          sliver: SliverList.builder(
+                            itemCount: replies.length - newer,
+                            itemBuilder: (_, i) => reply(newer + i),
                           ),
-                          MessageTile(root, key: ValueKey(root.id), inThread: true),
-                          const SizedBox(height: 8),
-                        ],
-                      ),
-                    ],
-                  ),
-          ),
-          if (root != null && !root.deleted)
-            Composer(
-              key: _composer,
-              channelId: root.channelId,
-              parentId: root.id,
-              hint: '답글 남기기',
+                        ),
+                        SliverList.list(
+                          children: [
+                            if (!s.threadComplete)
+                              TextButton(
+                                onPressed: s.loadOlderReplies,
+                                child: const Text('이전 답글 보기'),
+                              ),
+                            Padding(
+                              padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                              child: Row(
+                                spacing: 10,
+                                children: [
+                                  Text('답글 ${root.replyCount}개'),
+                                  const Expanded(child: Divider()),
+                                ],
+                              ),
+                            ),
+                            MessageTile(root, key: ValueKey(root.id), inThread: true),
+                            const SizedBox(height: 8),
+                          ],
+                        ),
+                      ],
+                    ),
             ),
+          ),
         ],
       ),
     );

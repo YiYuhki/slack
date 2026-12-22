@@ -11,10 +11,7 @@ void showAddWorkspace(BuildContext context) => showDialog(
   builder: (context) => AlertDialog(
     scrollable: true,
     title: const Text('워크스페이스 추가'),
-    content: SizedBox(
-      width: 360,
-      child: WorkspaceForms(onDone: () => Navigator.pop(context)),
-    ),
+    content: SizedBox(width: 360, child: WorkspaceForms(onDone: () => close(context))),
   ),
 );
 
@@ -65,7 +62,7 @@ class _FormDialogState extends State<FormDialog> {
       () => widget.onSubmit([for (final c in _controllers) c.text], _toggled),
     );
     if (!mounted) return;
-    ok ? Navigator.pop(context) : setState(() => _busy = false);
+    ok ? close(context) : setState(() => _busy = false);
   }
 
   @override
@@ -99,7 +96,7 @@ class _FormDialogState extends State<FormDialog> {
       ),
     ),
     actions: [
-      TextButton(onPressed: () => Navigator.pop(context), child: const Text('취소')),
+      TextButton(onPressed: () => close(context), child: const Text('취소')),
       FilledButton(onPressed: _busy ? null : _submit, child: Text(widget.action)),
     ],
   );
@@ -139,7 +136,7 @@ class _ListDialogState<T> extends State<ListDialog<T>> {
       final items = await widget.load();
       if (mounted) setState(() => _items = items);
     });
-    if (!ok && mounted && _items == null) Navigator.pop(context);
+    if (!ok && mounted && _items == null) close(context);
   }
 
   @override
@@ -164,7 +161,7 @@ class _ListDialogState<T> extends State<ListDialog<T>> {
         onPressed: () => widget.onAdd(context, _load),
         child: Text(widget.addLabel),
       ),
-      TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
+      TextButton(onPressed: () => close(context), child: const Text('닫기')),
     ],
   );
 }
@@ -240,7 +237,7 @@ Future<void> showChannelMembers(BuildContext context, Channel c) async {
         if (!c.isDm && outside.isNotEmpty)
           TextButton(
             onPressed: () {
-              Navigator.pop(context);
+              close(context);
               showDialog(
                 context: context,
                 builder: (_) => _PeoplePicker(
@@ -253,7 +250,7 @@ Future<void> showChannelMembers(BuildContext context, Channel c) async {
             },
             child: const Text('멤버 추가'),
           ),
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
+        TextButton(onPressed: () => close(context), child: const Text('닫기')),
       ],
     ),
   );
@@ -310,7 +307,7 @@ class _PeoplePickerState extends State<_PeoplePicker> {
     final ok = await context.read<Store>().attempt(
       () => widget.onSubmit!([..._selected]),
     );
-    if (ok && mounted) Navigator.pop(context);
+    if (ok && mounted) close(context);
   }
 
   @override
@@ -351,7 +348,7 @@ class _PeoplePickerState extends State<_PeoplePicker> {
                                 : Icons.circle_outlined,
                           ),
                     onTap: widget.action == null
-                        ? () => Navigator.pop(context, m.id)
+                        ? () => close(context, m.id)
                         : () => setState(() {
                             if (!_selected.remove(m.id)) _selected.add(m.id);
                           }),
@@ -363,7 +360,7 @@ class _PeoplePickerState extends State<_PeoplePicker> {
         ),
       ),
       actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('취소')),
+        TextButton(onPressed: () => close(context), child: const Text('취소')),
         if (widget.action case final action?)
           FilledButton(
             onPressed: _selected.isEmpty ? null : _submit,
@@ -397,16 +394,14 @@ Future<void> showChannelBrowser(BuildContext context) async {
                 ),
                 trailing: Text(c.joined ? '열기' : '참여'),
                 onTap: () {
-                  Navigator.pop(context);
+                  close(context);
                   s.attempt(() => c.joined ? s.openChannel(c.id) : s.joinChannel(c.id));
                 },
               ),
           ],
         ),
       ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
-      ],
+      actions: [TextButton(onPressed: () => close(context), child: const Text('닫기'))],
     ),
   );
 }
@@ -449,7 +444,7 @@ class _QuickSwitcherState extends State<_QuickSwitcher> {
         (Avatar(m.id, size: 24), m.name, () => s.attempt(() => s.openDm([m.id]))),
     ];
     void go(VoidCallback open) {
-      Navigator.pop(context);
+      close(context);
       open();
     }
 
@@ -498,14 +493,8 @@ Future<bool> confirm(
         title: Text(title),
         content: note == null ? null : SizedBox(width: 400, child: Text(note)),
         actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('취소'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: Text(action),
-          ),
+          TextButton(onPressed: () => close(context, false), child: const Text('취소')),
+          FilledButton(onPressed: () => close(context, true), child: Text(action)),
         ],
       ),
     ) ??

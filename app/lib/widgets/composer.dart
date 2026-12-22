@@ -16,6 +16,26 @@ import 'later.dart';
 import 'poll.dart';
 import 'voice.dart';
 
+/// [child] with the [composer] below it, which scrolls once it needs more than all the room.
+class AboveComposer extends StatelessWidget {
+  const AboveComposer({super.key, required this.child, required this.composer});
+  final Widget child;
+  final Widget? composer;
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(
+    builder: (_, box) => Column(
+      children: [
+        Expanded(child: child),
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: box.maxHeight),
+          child: SingleChildScrollView(reverse: true, child: composer),
+        ),
+      ],
+    ),
+  );
+}
+
 /// Message input with mention completion. Also used, with [editing], to edit in place.
 class Composer extends StatefulWidget {
   const Composer({
@@ -50,6 +70,7 @@ class ComposerState extends State<Composer> {
   bool _enterInComposition = false;
   List<(String name, String? id)> _suggestions = [];
   int _highlight = 0;
+  final _card = GlobalKey();
 
   List<Upload> get _files => _uploads.files;
 
@@ -112,13 +133,24 @@ class ComposerState extends State<Composer> {
             for (final m in _store.people)
               if (m.name.toLowerCase().contains(query)) (m.name, m.id),
             if (channelMention.startsWith(query)) (channelMention, null),
-          ].take(6).toList();
+          ].take(_room).toList();
     if (!listEquals(next, _suggestions)) {
       setState(() {
         _suggestions = next;
         _highlight = 0;
       });
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        final card = _card.currentContext;
+        if (card != null && card.mounted) Scrollable.ensureVisible(card);
+      });
     }
+  }
+
+  /// How many suggestions fit; a phone on its side with its keyboard open leaves little.
+  int get _room {
+    // Not from MediaQuery, where the scaffold has taken the keyboard out already.
+    final screen = MediaQueryData.fromView(View.of(context));
+    return ((screen.size.height - screen.viewInsets.bottom - 180) ~/ 60).clamp(1, 6);
   }
 
   KeyEventResult _onKey(FocusNode node, KeyEvent e) {
@@ -313,6 +345,7 @@ class ComposerState extends State<Composer> {
       children: [
         if (_suggestions.isNotEmpty)
           Card(
+            key: _card,
             margin: const EdgeInsets.fromLTRB(12, 0, 12, 4),
             child: Column(
               children: [

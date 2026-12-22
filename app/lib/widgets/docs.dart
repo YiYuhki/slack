@@ -10,6 +10,7 @@ import '../models.dart';
 import '../store.dart';
 import 'dialogs.dart';
 import 'message_body.dart';
+import 'common.dart';
 
 void showDocs(BuildContext context, Channel c) {
   final s = context.read<Store>();
@@ -38,7 +39,7 @@ void showDocs(BuildContext context, Channel c) {
           ),
         );
         if (created == null || !dialog.mounted) return;
-        Navigator.pop(dialog);
+        close(dialog);
         open(created!, edit: true);
       },
       tile: (context, d, _) => ListTile(
@@ -46,7 +47,7 @@ void showDocs(BuildContext context, Channel c) {
         title: Text(d.title),
         subtitle: Text('${s.nameOf(d.updatedBy)} · ${momentLabel(d.updatedAt)}'),
         onTap: () {
-          Navigator.pop(context);
+          close(context);
           open(d);
         },
       ),
@@ -168,7 +169,7 @@ class _DocScreenState extends State<DocScreen> {
       }
     });
     if (!mounted) return;
-    if (first && !ok) return Navigator.pop(context); // deleted, most likely
+    if (first && !ok) return close(context); // deleted, most likely
     setState(() => _failed = !ok);
   }
 
@@ -216,7 +217,7 @@ class _DocScreenState extends State<DocScreen> {
     if (_dirty && !_conflict) await _sync();
     if (!mounted) return;
     if (_dirty && !await confirm(context, '저장하지 못한 내용이 있습니다. 그래도 나갈까요?', '나가기')) return;
-    if (mounted) Navigator.pop(context);
+    if (mounted) close(context);
   }
 
   void _rename() => showDialog(
@@ -236,7 +237,7 @@ class _DocScreenState extends State<DocScreen> {
   Future<void> _delete() async {
     if (!await confirm(context, '"${_doc!.title}" 문서를 삭제할까요?', '삭제')) return;
     final ok = await _store.attempt(() => _store.deleteDoc(widget.id));
-    if (ok && mounted) Navigator.pop(context);
+    if (ok && mounted) close(context);
   }
 
   Future<void> _history() async {
@@ -391,7 +392,7 @@ class _HistoryState extends State<_History> {
           if (mounted) setState(() => _items = items);
         })
         .then((ok) {
-          if (!ok && mounted) Navigator.pop(context);
+          if (!ok && mounted) close(context);
         });
   }
 
@@ -443,11 +444,11 @@ class _HistoryState extends State<_History> {
             child: const Text('목록'),
           ),
           FilledButton(
-            onPressed: () => Navigator.pop(context, _body),
+            onPressed: () => close(context, _body),
             child: const Text('이 내용으로 되돌리기'),
           ),
         ] else
-          TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
+          TextButton(onPressed: () => close(context), child: const Text('닫기')),
       ],
     );
   }

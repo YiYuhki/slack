@@ -136,9 +136,7 @@ class _WorkspaceMembers extends StatelessWidget {
           ],
         ),
       ),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
-      ],
+      actions: [TextButton(onPressed: () => close(context), child: const Text('닫기'))],
     );
   }
 }

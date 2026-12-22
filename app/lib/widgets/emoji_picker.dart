@@ -134,7 +134,7 @@ class _EmojiPickerState extends State<_EmojiPicker> {
                     ),
                     onChanged: (v) => setState(() => _query = v),
                     onSubmitted: (_) {
-                      if (shown.isNotEmpty) Navigator.pop(context, shown.first.$1);
+                      if (shown.isNotEmpty) close(context, shown.first.$1);
                     },
                   ),
                 ),
@@ -162,7 +162,7 @@ class _EmojiPickerState extends State<_EmojiPicker> {
                             message: shown[i].$2,
                             child: InkWell(
                               borderRadius: BorderRadius.circular(8),
-                              onTap: () => Navigator.pop(context, shown[i].$1),
+                              onTap: () => close(context, shown[i].$1),
                               child: Center(child: EmojiView(shown[i].$1, size: 24)),
                             ),
                           ),

@@ -454,7 +454,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
     await reloadWorkspaces(); // we may have been removed
     if (workspace == null) return;
     _histories.removeWhere((id, _) => id != channelId);
-    await Future.wait([reloadMembers(), reloadChannels(), reloadEmoji()]);
+    await Future.wait([reloadMembers(), reloadChannels(), reloadEmoji(), _reloadSaved()]);
     if (channelId case final id?) {
       final anchor = history(id).anchor;
       await (anchor == null ? _loadLatest(id) : _loadAround(id, anchor));
@@ -1108,6 +1108,7 @@ class Store extends ChangeNotifier with WidgetsBindingObserver {
           always: true,
         );
       case 'channel_renamed':
+        _messagesSeen++; // a list on its way may have the old name
         channelById(e['channel_id'])
           ?..name = e['name']
           ..topic = e['topic'];

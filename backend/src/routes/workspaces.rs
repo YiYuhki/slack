@@ -99,7 +99,8 @@ pub async fn join(
     throttle(&st, &format!("join:{user}"), 20, 15).await?;
     let mut tx = st.db.begin().await?;
     let ws: Workspace = sqlx::query_as(
-        "SELECT id, name, invite_code, ai_enabled FROM workspaces WHERE invite_code = $1",
+        // Waits for a change of the code in progress, which may close the workspace for good.
+        "SELECT id, name, invite_code, ai_enabled FROM workspaces WHERE invite_code = $1 FOR SHARE",
     )
     .bind(req.invite_code.trim())
     .fetch_optional(&mut *tx)

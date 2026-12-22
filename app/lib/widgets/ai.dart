@@ -7,6 +7,7 @@ import '../store.dart';
 import 'dialogs.dart';
 import 'later.dart';
 import 'message_body.dart';
+import 'common.dart';
 
 void showAsk(BuildContext context) {
   final s = context.read<Store>();
@@ -119,7 +120,7 @@ class _AiDialogState<T> extends State<_AiDialog<T>> {
       final result = await widget.load();
       if (mounted) setState(() => _result = result);
     });
-    if (!ok && mounted) Navigator.pop(context);
+    if (!ok && mounted) close(context);
   }
 
   @override
@@ -147,9 +148,7 @@ class _AiDialogState<T> extends State<_AiDialog<T>> {
     return AlertDialog(
       title: Text(widget.title),
       content: SizedBox(width: 480, child: content),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(context), child: const Text('닫기')),
-      ],
+      actions: [TextButton(onPressed: () => close(context), child: const Text('닫기'))],
     );
   }
 }
@@ -223,7 +222,7 @@ class _TaskTileState extends State<_TaskTile> {
         icon: Icon(_added ? Icons.alarm_on : Icons.alarm_add),
       ),
       onTap: () {
-        Navigator.pop(context);
+        close(context);
         s.openMessage(t.channelId, t.messageId, parentId: t.parentId);
       },
     );

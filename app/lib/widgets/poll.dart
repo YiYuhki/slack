@@ -3,6 +3,7 @@ import 'package:provider/provider.dart';
 
 import '../models.dart';
 import '../store.dart';
+import 'common.dart';
 
 class PollView extends StatelessWidget {
   const PollView(this.message, {super.key});
@@ -143,7 +144,7 @@ class _PollEditorState extends State<_PollEditor> {
       ),
     );
     if (!mounted) return;
-    ok ? Navigator.pop(context) : setState(() => _busy = false);
+    ok ? close(context) : setState(() => _busy = false);
   }
 
   @override
@@ -183,7 +184,7 @@ class _PollEditorState extends State<_PollEditor> {
       ),
     ),
     actions: [
-      TextButton(onPressed: () => Navigator.pop(context), child: const Text('취소')),
+      TextButton(onPressed: () => close(context), child: const Text('취소')),
       FilledButton(onPressed: _busy ? null : _submit, child: const Text('올리기')),
     ],
   );

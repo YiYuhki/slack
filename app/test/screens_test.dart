@@ -2,7 +2,6 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -17,6 +16,7 @@ import 'package:maru/widgets/emoji_picker.dart';
 import 'package:maru/widgets/poll.dart';
 import 'package:maru/widgets/search.dart';
 import 'package:maru/widgets/settings.dart';
+import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'fake_server.dart';
@@ -184,6 +184,50 @@ void main() {
     expect(store.uploads['c1|null']!.files.single.file!.id, 'f9');
     await _close(tester, store);
     expect(store.uploads, isEmpty);
+  });
+
+  testWidgets('a long draft and mentions fit a phone on its side', (tester) async {
+    for (final keyboard in [0.0, 200.0]) {
+      final store = await _open(tester, const Size(740, 360), fakeServer);
+      store.openChannel('c1');
+      await _settle(tester);
+      tester.view.viewInsets = FakeViewPadding(bottom: keyboard);
+      await _settle(tester);
+      final field = find.descendant(
+        of: find.byType(Composer),
+        matching: find.byType(TextField),
+      );
+      for (final text in ['줄\n' * 12, '@']) {
+        await tester.enterText(field, text);
+        await _settle(tester);
+        expect(tester.takeException(), isNull, reason: '$text, keyboard $keyboard');
+      }
+      expect(find.byType(ListTile).hitTestable(), findsWidgets);
+      await _close(tester, store);
+    }
+  });
+
+  testWidgets('a dialog closed before its answer arrives closes only once', (
+    tester,
+  ) async {
+    final answer = Completer<http.Response>();
+    final store = await _open(tester, const Size(1280, 800), (req) {
+      return req.method == 'POST' && req.url.path.endsWith('/channels')
+          ? answer.future
+          : fakeServer(req);
+    });
+    showChannelEditor(tester.element(find.byType(HomeScreen)));
+    await _settle(tester);
+    await tester.enterText(find.widgetWithText(TextField, '이름'), '새 채널');
+    await tester.tap(find.widgetWithText(FilledButton, '만들기'));
+    await tester.pump();
+    await tester.tap(find.text('취소'));
+    await tester.pump(const Duration(milliseconds: 20)); // still fading out
+    answer.complete(_json({'id': 'c1'}));
+    await _settle(tester);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(find.byType(HomeScreen), findsOneWidget);
+    await _close(tester, store);
   });
 
   testWidgets('older saved messages can be loaded', (tester) async {

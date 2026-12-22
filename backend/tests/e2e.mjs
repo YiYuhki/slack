@@ -1,7 +1,7 @@
 // End-to-end API test. Run it with tests/e2e.sh, which starts two backend instances wired to
 // the fake mail, Google, Firebase and web servers below.
 import { createHmac } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createServer as createTcp } from 'node:net';
 import { rmSync, writeFileSync } from 'node:fs';
@@ -357,6 +357,20 @@ test('long threads come in pages', async () => {
   assert.deepEqual([last.length, last[0].body, last[1].body, last.at(-1).body], [201, 'root', '5', '204']);
   const first = await p.api('GET', `/messages/${root.id}/thread?before=${last[1].id}`);
   assert.deepEqual(first.map((m) => m.body), ['root', '0', '1', '2', '3', '4']);
+});
+
+test('nobody joins a workspace that is being closed', async () => {
+  const p = await person('Closer');
+  const late = await person('Late');
+  const w = await p.api('POST', '/workspaces', { name: 'Closing' });
+  // What deleting the last member's account does, held open for a moment.
+  const closing = spawn('psql', [process.env.DATABASE_URL, '-qc', `BEGIN;
+    UPDATE workspaces SET invite_code = 'closed ${run}' WHERE id = '${w.id}';
+    DELETE FROM workspace_members WHERE workspace_id = '${w.id}'; SELECT 1; SELECT pg_sleep(1); COMMIT`]);
+  const closed = new Promise((r) => closing.on('close', r));
+  await new Promise((r) => setTimeout(r, 500));
+  await late.api('POST', '/workspaces/join', { invite_code: w.invite_code }, 400);
+  await closed;
 });
 
 test('lists of messages come in pages', async () => {
