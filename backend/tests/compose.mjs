@@ -43,6 +43,11 @@ const { token } = await call(null, 'POST', '/auth/register', {
 const ws = await call(token, 'POST', '/workspaces', { name: '컨테이너' });
 const [channel] = await call(token, 'GET', `/workspaces/${ws.id}/channels`);
 
+const form = new FormData();
+form.append('file', new Blob(['content'], { type: 'text/plain' }), 'a.txt');
+const file = await call(token, 'POST', '/files', form);
+const send = () => call(token, 'POST', `/channels/${channel.id}/messages`, { body: '안녕하세요', file_ids: [file.id] });
+
 const live = new WebSocket(`${WEB.replace('http', 'ws')}/ws`);
 const heard = new Promise((resolve, reject) => {
   setTimeout(() => reject(new Error('no live event')), 10_000).unref();
@@ -53,10 +58,6 @@ const heard = new Promise((resolve, reject) => {
     if (event.type === 'message_created') resolve(event.message);
   };
 });
-const form = new FormData();
-form.append('file', new Blob(['content'], { type: 'text/plain' }), 'a.txt');
-const file = await call(token, 'POST', '/files', form);
-const send = () => call(token, 'POST', `/channels/${channel.id}/messages`, { body: '안녕하세요', file_ids: [file.id] });
 assert.equal((await heard).files[0].id, file.id);
 live.close();
 

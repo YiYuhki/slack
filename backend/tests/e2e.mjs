@@ -2,7 +2,7 @@
 // the fake mail, Google, Firebase and web servers below.
 import { createHmac, randomBytes } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { createServer, request } from 'node:http';
+import { Agent, createServer, request } from 'node:http';
 import { createServer as createTcp } from 'node:net';
 import { rmSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -780,6 +780,20 @@ test('floods are limited', async () => {
   const searches = await Promise.all([...Array(90)].map(() =>
     fetch(`${BASE}/api/workspaces/${w.id}/search?q=x`, { headers: { authorization: `Bearer ${p.token}` } })));
   assert.deepEqual([...new Set(searches.map((r) => r.status))].sort(), [200, 429]);
+});
+
+test('one member refused in the middle of an upload hears why', async () => {
+  // The proxy reports a failure of its own when the connection closes before it has sent all.
+  const answer = await new Promise((resolve, reject) => {
+    const body = Buffer.alloc(3_000_000);
+    request(`${BASE}/api/files`, {
+      method: 'POST',
+      agent: new Agent({ keepAlive: true }),
+      headers: { authorization: 'Bearer expired', 'content-length': body.length },
+    }, resolve).on('error', reject).end(body);
+  });
+  answer.destroy();
+  assert.deepEqual([answer.statusCode, answer.headers.connection], [401, undefined]);
 });
 
 test('every route refuses outsiders', async () => {

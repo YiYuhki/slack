@@ -2,6 +2,7 @@ mod ai;
 mod auth;
 mod clock;
 mod config;
+mod drain;
 mod error;
 mod jobs;
 mod live;
@@ -66,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
 
     // Auth uses a bearer header, never cookies, so a permissive CORS policy is safe.
     let app = routes::router()
+        .layer(axum::middleware::from_fn(drain::read_to_end))
         .layer(CorsLayer::permissive())
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone())
