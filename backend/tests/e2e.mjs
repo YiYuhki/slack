@@ -865,6 +865,9 @@ test('avatars, custom emoji and search filters', async () => {
   const fake = new FormData();
   fake.append('file', new Blob(['not a picture'], { type: 'image/png' }), 'a.png');
   assert.equal((await ann.api('POST', '/files', fake)).content_type, 'application/octet-stream');
+  const disguised = new FormData();
+  disguised.append('file', new Blob(['x']), 'a\u202egpj.exe');
+  assert.equal((await ann.api('POST', '/files', disguised)).filename, 'agpj.exe');
   const live = connect(bob.token);
   await live.next((e) => e.type === 'ready');
   await ann.api('PUT', '/me/avatar', { file_id: file });
