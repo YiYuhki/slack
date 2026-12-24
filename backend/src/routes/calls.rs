@@ -74,16 +74,17 @@ pub async fn join(
     Ok(Json(json!({ "url": lk.url, "token": token })))
 }
 
-async fn touch(st: &AppState, channel: Uuid, user: Uuid) -> AppResult<()> {
-    sqlx::query(
+/// Returns whether they were not listed before.
+async fn touch(st: &AppState, channel: Uuid, user: Uuid) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
         "INSERT INTO call_participants (channel_id, user_id) VALUES ($1, $2)
-         ON CONFLICT (channel_id, user_id) DO UPDATE SET seen_at = now()",
+         ON CONFLICT (channel_id, user_id) DO UPDATE SET seen_at = now()
+         RETURNING xmax = 0",
     )
     .bind(channel)
     .bind(user)
-    .execute(&st.db)
-    .await?;
-    Ok(())
+    .fetch_one(&st.db)
+    .await?)
 }
 
 /// Clients repeat this while connected; it also restores an entry that expired.
@@ -93,7 +94,9 @@ pub async fn keep_alive(
     Path(channel): Path<Uuid>,
 ) -> AppResult<StatusCode> {
     require_member(&st.db, channel, user).await?;
-    touch(&st, channel, user).await?;
+    if touch(&st, channel, user).await? {
+        changed(&st, channel, None).await?;
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -213,15 +216,25 @@ async fn put_out_strangers(st: &AppState) -> AppResult<()> {
         if !known {
             continue;
         }
-        // Asked first: whoever joins the channel meanwhile is then in the later answer.
-        let inside =
-            room_service(st, "ListParticipants", json!({ "room": name }), Some(name)).await?;
-        let members = st.channel_audience(channel).await?;
-        for person in inside["participants"].as_array().into_iter().flatten() {
-            let id = person["identity"].as_str().and_then(|i| i.parse().ok());
-            if id.is_some_and(|id| !members.contains(&id)) {
-                let body = json!({ "room": name, "identity": id });
-                room_service(st, "RemoveParticipant", body, Some(name)).await?;
+        // A room that closes meanwhile must not keep the others from being checked.
+        if let Err(e) = check_room(st, channel, name).await {
+            tracing::warn!("checking call {name}: {e:?}");
+        }
+    }
+    Ok(())
+}
+
+async fn check_room(st: &AppState, channel: Uuid, name: &str) -> AppResult<()> {
+    // Asked first: whoever joins the channel meanwhile is then in the later answer.
+    let inside = room_service(st, "ListParticipants", json!({ "room": name }), Some(name)).await?;
+    let members = st.channel_audience(channel).await?;
+    for person in inside["participants"].as_array().into_iter().flatten() {
+        let id = person["identity"].as_str().and_then(|i| i.parse().ok());
+        if id.is_some_and(|id| !members.contains(&id)) {
+            let body = json!({ "room": name, "identity": id });
+            // Fails when they have just left.
+            if let Err(e) = room_service(st, "RemoveParticipant", body, Some(name)).await {
+                tracing::warn!("not removed from {name}: {e:?}");
             }
         }
     }

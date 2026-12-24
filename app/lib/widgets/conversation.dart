@@ -152,7 +152,7 @@ class _Messages extends StatelessWidget {
     final firstUnread = unreadFrom == null
         ? null
         : items
-              .where((m) => m.createdAt.isAfter(unreadFrom) && !s.isMe(m.userId))
+              .where((m) => m.createdAt.isAfter(unreadFrom) && !s.isMine(m))
               .firstOrNull
               ?.id;
     Widget tile(int index) {

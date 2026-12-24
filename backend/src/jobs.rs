@@ -95,12 +95,13 @@ async fn delete_abandoned(st: &AppState) -> AppResult<bool> {
 }
 
 async fn once(st: &AppState, n: u32) -> AppResult<()> {
-    while send_scheduled(st).await? {}
-    while deliver_reminder(st).await? {}
+    // First: whatever goes wrong below, the other instances must not take this one for dead.
     if n.is_multiple_of(7) {
         st.heartbeat().await?;
         calls::expire(st).await?;
     }
+    while send_scheduled(st).await? {}
+    while deliver_reminder(st).await? {}
     if n.is_multiple_of(10) {
         for sql in [
             "DELETE FROM live_events WHERE created_at < now() - interval '1 minute'",

@@ -349,7 +349,8 @@ fn parse_mentions(body: &str) -> Mentions {
     }
 }
 
-/// Only people in the channel can be mentioned; others could not open the message.
+/// Only people in the channel can be mentioned; others could not open the message. Nobody mentions
+/// themselves, but an integration may mention whoever set it up.
 async fn store_mentions(conn: &mut PgConnection, message: Uuid, body: &str) -> AppResult<()> {
     let m = parse_mentions(body);
     sqlx::query("DELETE FROM mentions WHERE message_id = $1")
@@ -360,7 +361,8 @@ async fn store_mentions(conn: &mut PgConnection, message: Uuid, body: &str) -> A
         "INSERT INTO mentions (message_id, user_id, channel_id, created_at)
          SELECT m.id, cm.user_id, m.channel_id, m.created_at
          FROM messages m JOIN channel_members cm ON cm.channel_id = m.channel_id
-         WHERE m.id = $1 AND cm.user_id <> m.user_id AND ($2 OR cm.user_id = ANY($3))",
+         WHERE m.id = $1 AND (cm.user_id <> m.user_id OR m.bot_name IS NOT NULL)
+           AND ($2 OR cm.user_id = ANY($3))",
     )
     .bind(message)
     .bind(m.everyone)

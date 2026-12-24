@@ -69,14 +69,20 @@ pub async fn verify_token(st: &AppState, token: &str) -> AppResult<Claims> {
     live.then_some(claims).ok_or_else(expired)
 }
 
-/// Fails once `key` has been hit `max` times within the window. Records the attempt.
+/// Fails once `key` has been hit `max` times within the window. Records the attempt, unless it is
+/// refused: a flood must not fill the table and make every further check slower.
 pub async fn throttle(st: &AppState, key: &str, max: i64, minutes: i32) -> AppResult<()> {
+    // Keys contain what callers send, and the index has no room for very long ones.
+    let hashed = (key.len() > 500).then(|| sha256(key));
     let recent: i64 = sqlx::query_scalar(
-        "WITH hit AS (INSERT INTO throttle (key) VALUES ($1))
-         SELECT count(*) FROM throttle WHERE key = $1 AND at > now() - make_interval(mins => $2)",
+        "WITH recent AS (SELECT count(*) AS n FROM throttle
+                         WHERE key = $1 AND at > now() - make_interval(mins => $2)),
+              hit AS (INSERT INTO throttle (key) SELECT $1 FROM recent WHERE n < $3)
+         SELECT n FROM recent",
     )
-    .bind(key)
+    .bind(hashed.as_deref().unwrap_or(key))
     .bind(minutes)
+    .bind(max)
     .fetch_one(&st.db)
     .await?;
     if recent >= max {

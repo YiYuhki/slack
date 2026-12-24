@@ -1,8 +1,8 @@
 // End-to-end API test. Run it with tests/e2e.sh, which starts two backend instances wired to
 // the fake mail, Google, Firebase and web servers below.
-import { createHmac } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
-import { createServer } from 'node:http';
+import { createServer, request } from 'node:http';
 import { createServer as createTcp } from 'node:net';
 import { rmSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
@@ -120,6 +120,8 @@ const web = createServer((req, res) => {
 after(() => { smtp.close(); web.close(); web.closeAllConnections(); });
 const requested = (path, match = () => true) =>
   until(() => requests.find((r) => r.path === path && match(r)), path);
+
+const sql = (q) => execFileSync('psql', [process.env.DATABASE_URL, '-qAtc', q]).toString().trim();
 
 async function person(name) {
   const email = `${name}-${run}@example.com`.toLowerCase();
@@ -257,6 +259,29 @@ test('typing and presence', async () => {
   b.ws.close();
   await a.next((e) => e.type === 'presence' && e.offline.includes(bob.id));
   a.ws.close();
+});
+
+test('presence survives quick reconnects and a server given up on', async () => {
+  const p = await person('Flaky');
+  const listed = () => +sql(`SELECT count(*) FROM live_users WHERE user_id = '${p.id}'`);
+  let c = connect(p.token);
+  await c.next((e) => e.type === 'ready');
+  for (let i = 0; i < 40; i++) {
+    c.ws.close();
+    c = connect(p.token);
+    await c.next((e) => e.type === 'ready');
+  }
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(listed(), 1);
+  // As other instances do when one is silent for a minute. Its people have to reconnect.
+  const closed = new Promise((r) => { c.ws.onclose = r; });
+  sql('DELETE FROM live_instances');
+  assert.equal(listed(), 0);
+  await Promise.race([closed, new Promise((_, no) => setTimeout(no, 20_000, new Error('still connected')))]);
+  c = connect(p.token);
+  await c.next((e) => e.type === 'ready');
+  await until(() => listed() === 1, 'presence');
+  c.ws.close();
 });
 
 test('an unauthenticated socket is closed', async () => {
@@ -471,6 +496,16 @@ test('repeated sign-in attempts are blocked', async () => {
   const email = `brute-${run}@example.com`;
   for (let i = 0; i < 10; i++) await call(null, 'POST', '/auth/login', { email, password: 'x' }, 401);
   await call(null, 'POST', '/auth/login', { email, password: 'x' }, 429);
+  // Nor can one address try a password on one account after another.
+  const from = (localAddress, i) => new Promise((done, fail) => {
+    const body = JSON.stringify({ email: `spray-${i}-${run}@example.com`, password: 'x' });
+    const headers = { 'content-type': 'application/json' };
+    request(`${BASE}/api/auth/login`.replace('localhost', '127.0.0.1'), { method: 'POST', localAddress, headers },
+      (res) => { res.resume(); done(res.statusCode); }).on('error', fail).end(body);
+  });
+  const statuses = await Promise.all([...Array(400)].map((_, i) => from('127.0.0.9', i)));
+  assert.deepEqual([...new Set(statuses)].sort(), [401, 429]);
+  assert.equal(await from('127.0.0.10', 0), 401);
 });
 
 test('google sign-in', async () => {
@@ -492,7 +527,6 @@ test('google sign-in', async () => {
   // An unverified squatter loses the account to the address's real owner.
   const email = `squat-${run}@example.com`;
   await call(null, 'POST', '/auth/register', { email, password: 'password123', display_name: 'S' });
-  const sql = (q) => execFileSync('psql', [process.env.DATABASE_URL, '-qAtc', q]).toString().trim();
   sql(`INSERT INTO device_tokens (token, user_id) SELECT 'squatter', id FROM users WHERE email = '${email}'`);
   await call(null, 'POST', '/auth/google/finish', await signIn({ email }));
   assert.equal(sql(`SELECT count(*) FROM device_tokens WHERE token = 'squatter'`), '0');
@@ -635,6 +669,10 @@ test('webhooks, bots and link previews', async () => {
   });
   assert.equal(res.status, 204);
   assert.match((await last()).body, /a\/b/);
+  // Whoever set the hook up did not write its messages, so they are news to them too.
+  await call(null, 'POST', `/hooks/${hook.secret}`, { text: `<@${bob.id}> 실패` }, 204);
+  const mine = (await bob.api('GET', `/workspaces/${ws.id}/channels`)).find((x) => x.id === c.id);
+  assert.deepEqual([mine.unread_count, mine.mention_count], [3, 1]);
   await call(null, 'POST', '/hooks/nope', { text: 'x' }, 404);
 
   await bob.api('POST', `/channels/${c.id}/webhooks`, { name: 'Bot', url: `${FAKE}/bot` }, 403);
@@ -700,6 +738,10 @@ test('hostile input is refused, not a server error', async () => {
   await ann.api('GET', `/workspaces/${ws.id}/search?q=%00`, undefined, 400);
   await ann.api('GET', `/workspaces/${ws.id}/search?q=${encodeURIComponent("'; DROP TABLE users; --")}`);
   await ann.api('POST', path, { body: 'x'.repeat(12_001) }, 400);
+  const long = randomBytes(6000).toString('hex');
+  await call(null, 'POST', '/auth/login', { email: long, password: 'x' }, 401);
+  await call(null, 'POST', '/auth/forgot', { email: long }, 204);
+  await ann.api('POST', '/me/devices', { token: long.slice(0, 4000) }, 400);
   const m = await ann.api('POST', path, { body: 'react to me' });
   for (let i = 0; i < 50; i++) {
     await ann.api('POST', `/messages/${m.id}/reactions`, { emoji: String.fromCodePoint(0x1f600 + i) });
@@ -732,6 +774,9 @@ test('floods are limited', async () => {
   }));
   assert.ok(statuses.includes(429));
   assert.deepEqual([...new Set(statuses)].sort(), [200, 429]);
+  // Refused requests leave nothing behind that would slow the next check down.
+  const rows = +sql(`SELECT count(*) FROM throttle WHERE key = 'write:${p.id}'`);
+  assert.ok(rows < 290, `${rows} rows`);
   const searches = await Promise.all([...Array(90)].map(() =>
     fetch(`${BASE}/api/workspaces/${w.id}/search?q=x`, { headers: { authorization: `Bearer ${p.token}` } })));
   assert.deepEqual([...new Set(searches.map((r) => r.status))].sort(), [200, 429]);
@@ -860,6 +905,10 @@ test('calls', async () => {
   assert.deepEqual([claims.sub, claims.video.room], [ann.id, general.id]);
   const e = await live.next((x) => x.type === 'call_changed');
   assert.deepEqual([e.user_ids, e.started_by], [[ann.id], ann.id]);
+  // Whoever was given up on comes back for everyone.
+  sql(`DELETE FROM call_participants WHERE channel_id = '${general.id}'`);
+  await ann.api('PUT', `/channels/${general.id}/call`, {}, 204);
+  assert.deepEqual((await live.next((x) => x.type === 'call_changed')).user_ids, [ann.id]);
   await ann.api('DELETE', `/channels/${general.id}/call`, undefined, 204);
   assert.deepEqual((await live.next((x) => x.type === 'call_changed')).user_ids, []);
   live.ws.close();

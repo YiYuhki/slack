@@ -16,7 +16,7 @@ use axum::{
     },
     response::Response,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{stream::SplitSink, SinkExt, StreamExt};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sqlx::postgres::PgListener;
@@ -31,6 +31,8 @@ use crate::{
 
 /// A client that falls this many events behind is disconnected; it refetches on reconnect.
 const QUEUE: usize = 256;
+/// A client that takes nothing for this long is disconnected as well.
+const STALLED: Duration = Duration::from_secs(15);
 /// Tells a user's sockets to close because their sign-ins were revoked.
 const REVOKED: &str = r#"{"type":"session_revoked"}"#;
 const PING: &str = r#"{"type":"ping"}"#;
@@ -164,13 +166,18 @@ impl AppState {
 
     /// Registers this instance; call before serving and then periodically.
     pub async fn heartbeat(&self) -> AppResult<()> {
-        sqlx::query(
+        let new: bool = sqlx::query_scalar(
             "INSERT INTO live_instances (id) VALUES ($1)
-             ON CONFLICT (id) DO UPDATE SET seen_at = now()",
+             ON CONFLICT (id) DO UPDATE SET seen_at = now() RETURNING xmax = 0",
         )
         .bind(self.hub.instance)
-        .execute(&self.db)
+        .fetch_one(&self.db)
         .await?;
+        if new {
+            // Not only at the start: when others gave this instance up, its people were dropped
+            // from the list of who is online, and reconnecting puts them back.
+            self.hub.drop_all();
+        }
         sqlx::query("DELETE FROM live_instances WHERE seen_at < now() - interval '1 minute'")
             .execute(&self.db)
             .await?;
@@ -196,16 +203,24 @@ impl AppState {
     /// Records the user's local connection state and notes a change of overall presence.
     async fn sync_presence(&self, user: Uuid) -> AppResult<()> {
         let before = self.is_online(user).await?;
-        let sql = if self.hub.is_local(user) {
-            "INSERT INTO live_users (user_id, instance_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
-        } else {
-            "DELETE FROM live_users WHERE user_id = $1 AND instance_id = $2"
-        };
-        sqlx::query(sql)
-            .bind(user)
-            .bind(self.hub.instance)
-            .execute(&self.db)
-            .await?;
+        loop {
+            let local = self.hub.is_local(user);
+            let sql = if local {
+                "INSERT INTO live_users (user_id, instance_id) VALUES ($1, $2)
+                 ON CONFLICT DO NOTHING"
+            } else {
+                "DELETE FROM live_users WHERE user_id = $1 AND instance_id = $2"
+            };
+            sqlx::query(sql)
+                .bind(user)
+                .bind(self.hub.instance)
+                .execute(&self.db)
+                .await?;
+            // Someone who reconnects at once may have been recorded before this took them out.
+            if self.hub.is_local(user) == local {
+                break;
+            }
+        }
         let online = self.is_online(user).await?;
         if online != before {
             self.hub.changed.lock().unwrap().insert(user);
@@ -316,6 +331,15 @@ async fn authenticate(state: &AppState, socket: &mut WebSocket) -> Option<(Uuid,
     }
 }
 
+/// False when the connection is of no more use. Without a limit, a client that stops reading would
+/// be kept, and shown as online, for as long as it likes.
+async fn send(sink: &mut SplitSink<WebSocket, Message>, message: Message) -> bool {
+    matches!(
+        tokio::time::timeout(STALLED, sink.send(message)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn run(state: AppState, mut socket: WebSocket) {
     let Some((user, token)) = authenticate(&state, &mut socket).await else {
         return;
@@ -335,11 +359,11 @@ async fn run(state: AppState, mut socket: WebSocket) {
     let (mut idle, mut pings) = (0, 0u32);
     let mut typed: Option<Instant> = None;
     let ready = Message::Text(json!({ "type": "ready" }).to_string().into());
-    let mut alive = sink.send(ready).await.is_ok();
+    let mut alive = send(&mut sink, ready).await;
     while alive {
         tokio::select! {
             out = rx.recv() => alive = match out {
-                Some(text) => sink.send(Message::Text(text)).await.is_ok(),
+                Some(text) => send(&mut sink, Message::Text(text)).await,
                 None => false,
             },
             _ = ping.tick() => {
@@ -355,8 +379,8 @@ async fn run(state: AppState, mut socket: WebSocket) {
                 // browser cannot see frames: silence tells it that the connection is dead.
                 alive = !ended
                     && idle <= 3
-                    && sink.send(Message::Ping(Default::default())).await.is_ok()
-                    && sink.send(Message::Text(PING.into())).await.is_ok();
+                    && send(&mut sink, Message::Ping(Default::default())).await
+                    && send(&mut sink, Message::Text(PING.into())).await;
             }
             incoming = stream.next() => match incoming {
                 Some(Ok(Message::Text(text))) => {

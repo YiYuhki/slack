@@ -47,7 +47,8 @@ const MY_CHANNELS: &str = "
         (SELECT count(*) FROM (
             SELECT 1 FROM messages m
             WHERE m.channel_id = c.id AND (m.parent_id IS NULL OR m.broadcast)
-              AND m.created_at > c.last_read_at AND m.user_id <> $2 AND NOT m.deleted
+              AND m.created_at > c.last_read_at AND NOT m.deleted
+              AND (m.user_id <> $2 OR m.bot_name IS NOT NULL)
             LIMIT 100) unread) AS unread_count,
         (SELECT count(*) FROM (
             SELECT 1 FROM mentions x

@@ -341,6 +341,8 @@ pub async fn login(
     Json(req): Json<Login>,
 ) -> AppResult<Json<Value>> {
     let email = req.email.trim().to_lowercase();
+    // Against trying one password on many accounts; high because an office may share an address.
+    throttle(&st, &format!("login-ip:{}", ip.0), 300, 15).await?;
     // The tight limit is per address, so an attacker cannot lock the owner out elsewhere.
     throttle(&st, &format!("login:{email}:{}", ip.0), 10, 15).await?;
     throttle(&st, &format!("login:{email}"), 100, 15).await?;
@@ -674,7 +676,10 @@ pub async fn add_device(
     AuthUser(user): AuthUser,
     Json(req): Json<Device>,
 ) -> AppResult<StatusCode> {
-    let token = required(&req.token, 4096, "기기 토큰")?;
+    let token = required(&req.token, 2000, "기기 토큰")?;
+    if !token.is_ascii() {
+        return Err(bad("기기 토큰이 올바르지 않습니다"));
+    }
     // A device that changes accounts moves to the new one.
     sqlx::query(
         "INSERT INTO device_tokens (token, user_id) VALUES ($1, $2)
