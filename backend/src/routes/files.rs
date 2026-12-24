@@ -5,6 +5,8 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use std::{io::Read, path::PathBuf, time::Duration};
+use tokio::io::AsyncWriteExt;
 use tokio_util::io::ReaderStream;
 use uuid::Uuid;
 
@@ -24,7 +26,7 @@ pub async fn upload(
     mut form: Multipart,
 ) -> AppResult<Json<FileInfo>> {
     throttle(&st, &format!("upload:{user}"), 200, 60).await?;
-    let field = form
+    let mut field = form
         .next_field()
         .await
         .map_err(|e| AppError::BadRequest(e.body_text()))?
@@ -37,15 +39,26 @@ pub async fn upload(
         .take(200)
         .collect();
     let claimed = field.content_type().unwrap_or("").to_owned();
-    let bytes = field
-        .bytes()
+    // Straight to disk: a few large uploads at once would otherwise use up all memory.
+    let incoming = Incoming(incoming_dir(&st).join(Uuid::new_v4().to_string()));
+    let mut file = tokio::fs::File::create(&incoming.0).await?;
+    let mut size = 0;
+    while let Some(chunk) = field
+        .chunk()
         .await
-        .map_err(|e| AppError::BadRequest(e.body_text()))?;
-    if bytes.len() > MAX_BYTES {
-        return Err(bad("파일은 25MB까지 올릴 수 있습니다"));
+        .map_err(|e| AppError::BadRequest(e.body_text()))?
+    {
+        size += chunk.len();
+        if size > MAX_BYTES {
+            return Err(bad("파일은 25MB까지 올릴 수 있습니다"));
+        }
+        file.write_all(&chunk).await?;
     }
+    file.flush().await?;
+    drop(file);
     // Clients preview what is called an image, so it must be one they can handle.
-    let trusted = !claimed.is_empty() && (!claimed.starts_with("image/") || is_viewable(&bytes));
+    let trusted =
+        !claimed.is_empty() && (!claimed.starts_with("image/") || incoming.is_viewable().await);
     let content_type = if trusted {
         claimed
     } else {
@@ -59,29 +72,48 @@ pub async fn upload(
     .bind(user)
     .bind(filename)
     .bind(content_type)
-    .bind(bytes.len() as i64)
+    .bind(size as i64)
     .fetch_one(&mut *tx)
     .await?;
     // Stored under the generated id, so the client-supplied name never touches the filesystem.
-    let path = st.cfg.upload_dir.join(info.id.to_string());
-    if let Err(e) = tokio::fs::write(&path, &bytes).await {
-        let _ = tokio::fs::remove_file(&path).await; // half a file, e.g. on a full disk
-        return Err(e.into());
-    }
+    tokio::fs::rename(&incoming.0, st.cfg.upload_dir.join(info.id.to_string())).await?;
     tx.commit().await?;
     Ok(Json(info))
+}
+
+pub fn incoming_dir(st: &AppState) -> PathBuf {
+    st.cfg.upload_dir.join("incoming")
+}
+
+/// A file being received. Goes away with the request, unless it has been moved to its place.
+struct Incoming(PathBuf);
+
+impl Incoming {
+    /// A small file can claim enormous dimensions, which would exhaust a viewer's memory.
+    async fn is_viewable(&self) -> bool {
+        use imagesize::ImageType::{Gif, Jpeg, Png, Webp};
+        let path = self.0.clone();
+        let look = move || {
+            let mut head = Vec::new();
+            let file = std::fs::File::open(&path).ok()?;
+            file.take(64).read_to_end(&mut head).ok()?;
+            let known = matches!(imagesize::image_type(&head), Ok(Png | Jpeg | Gif | Webp));
+            let size = imagesize::size(&path).ok()?;
+            Some(known && size.width.saturating_mul(size.height) <= MAX_PIXELS)
+        };
+        matches!(tokio::task::spawn_blocking(look).await, Ok(Some(true)))
+    }
+}
+
+impl Drop for Incoming {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 /// Characters that change the direction of text make "a\u{202e}gpj.exe" look like a picture.
 fn turns_text(c: char) -> bool {
     matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
-}
-
-/// A small file can claim enormous dimensions, which would exhaust a viewer's memory.
-fn is_viewable(bytes: &[u8]) -> bool {
-    use imagesize::ImageType::{Gif, Jpeg, Png, Webp};
-    matches!(imagesize::image_type(bytes), Ok(Png | Jpeg | Gif | Webp))
-        && imagesize::blob_size(bytes).is_ok_and(|s| s.width.saturating_mul(s.height) <= MAX_PIXELS)
 }
 
 /// Deletes uploads that were never sent, and pictures that have been replaced.
@@ -99,6 +131,15 @@ pub async fn remove_unused(st: &AppState) -> AppResult<()> {
     .await?;
     for id in gone {
         remove_from_disk(st, id).await;
+    }
+    // What was being received when a server stopped.
+    let mut dir = tokio::fs::read_dir(incoming_dir(st)).await?;
+    while let Some(file) = dir.next_entry().await? {
+        let age = file.metadata().await.and_then(|m| m.modified());
+        let age = age.ok().and_then(|at| at.elapsed().ok());
+        if age.is_some_and(|age| age > Duration::from_secs(24 * 3600)) {
+            let _ = tokio::fs::remove_file(file.path()).await; // or another server did
+        }
     }
     Ok(())
 }

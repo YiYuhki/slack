@@ -9,7 +9,11 @@ use axum::{
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::net::SocketAddr;
+use std::{
+    net::SocketAddr,
+    sync::{Arc, LazyLock},
+};
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::{
@@ -111,16 +115,32 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
-/// Argon2 is deliberately slow, so both functions run off the async workers.
+/// Argon2 deliberately takes time and 19 MB of memory. It runs off the async workers, and only as
+/// often at once as there are cores: a flood of sign-ins must wait instead of using up all memory.
+async fn hashing<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, argon2::password_hash::Error> + Send + 'static,
+) -> AppResult<T> {
+    static SLOTS: LazyLock<Arc<Semaphore>> = LazyLock::new(|| {
+        let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
+        Arc::new(Semaphore::new(cores))
+    });
+    let slot = SLOTS.clone().acquire_owned().await;
+    let done = tokio::task::spawn_blocking(move || {
+        let _slot = slot; // kept even when the caller has gone
+        work()
+    });
+    done.await
+        .map_err(|e| AppError::Internal(e.into()))?
+        .map_err(|e| AppError::Internal(anyhow::anyhow!("password hash: {e}")))
+}
+
 pub async fn hash_password(password: String) -> AppResult<String> {
-    tokio::task::spawn_blocking(move || {
+    hashing(move || {
         Argon2::default()
             .hash_password(password.as_bytes(), &SaltString::generate(&mut OsRng))
             .map(|h| h.to_string())
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("hash: {e}")))
     })
     .await
-    .map_err(|e| AppError::Internal(e.into()))?
 }
 
 pub async fn verify_password(password: String, hash: String) -> AppResult<bool> {
@@ -128,17 +148,13 @@ pub async fn verify_password(password: String, hash: String) -> AppResult<bool> 
     if hash.is_empty() {
         return Ok(false);
     }
-    tokio::task::spawn_blocking(move || {
-        PasswordHash::new(&hash)
-            .map(|h| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), &h)
-                    .is_ok()
-            })
-            .map_err(|e| AppError::Internal(anyhow::anyhow!("verify: {e}")))
+    hashing(move || {
+        let hash = PasswordHash::new(&hash)?;
+        Ok(Argon2::default()
+            .verify_password(password.as_bytes(), &hash)
+            .is_ok())
     })
     .await
-    .map_err(|e| AppError::Internal(e.into()))?
 }
 
 pub struct AuthUser(pub Uuid);
@@ -163,5 +179,28 @@ impl FromRequestParts<AppState> for Claims {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or_else(|| AppError::Unauthorized("로그인이 필요합니다".into()))?;
         verify_token(state, token).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+
+    #[tokio::test]
+    async fn few_passwords_are_hashed_at_once() {
+        static NOW: AtomicUsize = AtomicUsize::new(0);
+        static MOST: AtomicUsize = AtomicUsize::new(0);
+        let cores = std::thread::available_parallelism().unwrap().get();
+        let all = (0..cores * 4).map(|_| {
+            hashing(|| {
+                MOST.fetch_max(NOW.fetch_add(1, SeqCst) + 1, SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                NOW.fetch_sub(1, SeqCst);
+                Ok(())
+            })
+        });
+        futures_util::future::try_join_all(all).await.unwrap();
+        assert!(MOST.load(SeqCst) <= cores);
     }
 }

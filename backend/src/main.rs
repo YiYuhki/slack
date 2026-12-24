@@ -41,7 +41,7 @@ async fn main() -> anyhow::Result<()> {
     let database_url = std::env::var("DATABASE_URL").context("DATABASE_URL is required")?;
     let bind = std::env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".into());
     let cfg = config::Config::from_env()?;
-    tokio::fs::create_dir_all(&cfg.upload_dir).await?;
+    tokio::fs::create_dir_all(cfg.upload_dir.join("incoming")).await?;
 
     let db = PgPoolOptions::new()
         .max_connections(20)

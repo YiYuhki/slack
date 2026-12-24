@@ -4,7 +4,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { execFileSync, spawn } from 'node:child_process';
 import { Agent, createServer, request } from 'node:http';
 import { createServer as createTcp } from 'node:net';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
 
@@ -794,6 +794,23 @@ test('one member refused in the middle of an upload hears why', async () => {
   });
   answer.destroy();
   assert.deepEqual([answer.statusCode, answer.headers.connection], [401, undefined]);
+});
+
+test('one member uploads straight to disk, and an upload cut short leaves nothing', async () => {
+  const dir = `${process.env.UPLOAD_DIR}/incoming`;
+  const received = () => readdirSync(dir).reduce((sum, f) => sum + statSync(`${dir}/${f}`).size, 0);
+  const upload = request(`${BASE}/api/files`, {
+    method: 'POST',
+    headers: {
+      authorization: `Bearer ${ann.token}`, 'content-length': 9_000_000,
+      'content-type': 'multipart/form-data; boundary=x',
+    },
+  }).on('error', () => {});
+  upload.write('--x\r\ncontent-disposition: form-data; name="file"; filename="a"\r\n\r\n');
+  upload.write(Buffer.alloc(4_000_000));
+  await until(() => received() > 3_000_000, 'the first half on disk');
+  upload.destroy();
+  await until(() => received() === 0, 'its removal');
 });
 
 test('every route refuses outsiders', async () => {
