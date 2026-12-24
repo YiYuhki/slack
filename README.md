@@ -40,7 +40,7 @@ http://localhost:3000 에서 접속합니다.
 | --- | --- | --- |
 | 이메일 인증, 비밀번호 재설정 | SMTP 계정 | `SMTP_URL=smtps://user:pass@host`, `MAIL_FROM=마루 <no-reply@내도메인>` |
 | Google 로그인 | Google Cloud의 OAuth 클라이언트(웹) | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, 리디렉션 URI `<PUBLIC_URL>/api/auth/google/callback` |
-| 통화 | 열린 포트 7880, 7881/tcp, 7882/udp | `LIVEKIT_*` 값을 정하고 `docker compose --profile calls up` |
+| 통화 | 열린 포트 7880, 7881/tcp, 7882/udp | `LIVEKIT_*` 값을 정하고(`LIVEKIT_API_URL=http://livekit:7880`) `docker compose --profile calls up` |
 | 휴대폰 푸시 | Firebase 프로젝트 | 아래 참고 |
 | AI | [Claude Console](https://platform.claude.com)의 API 키(사용량만큼 과금) | `ANTHROPIC_API_KEY`, 이어서 앱의 워크스페이스 메뉴에서 관리자가 `AI 기능 켜기` |
 

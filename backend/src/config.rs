@@ -19,7 +19,10 @@ pub struct Mail {
 }
 
 pub struct LiveKit {
+    /// Where the apps connect.
     pub url: String,
+    /// Where this server reaches it, which from inside a container may be another address.
+    pub api_url: String,
     pub key: String,
     pub secret: String,
 }
@@ -81,6 +84,10 @@ impl Config {
             Some(key) => Some(LiveKit {
                 key,
                 secret: need("LIVEKIT_API_SECRET")?,
+                api_url: match var("LIVEKIT_API_URL") {
+                    Some(url) => url,
+                    None => need("LIVEKIT_URL")?,
+                },
                 url: need("LIVEKIT_URL")?,
             }),
             None => None,

@@ -171,7 +171,7 @@ async fn room_service(
     let key = EncodingKey::from_secret(lk.secret.as_bytes());
     let token =
         encode(&Header::default(), &claims, &key).map_err(|e| AppError::Internal(e.into()))?;
-    let host = lk.url.trim_end_matches('/');
+    let host = lk.api_url.trim_end_matches('/');
     let host = match host.strip_prefix("ws") {
         Some(rest) => format!("http{rest}"),
         None => host.to_owned(),
