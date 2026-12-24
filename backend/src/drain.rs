@@ -1,6 +1,7 @@
 //! Reads what a refused request still has to say. Closing the connection in the middle of an
 //! upload makes the proxy in front answer 502, and the app never learns that, for example, it
-//! has been signed out.
+//! has been signed out. A connection closed right after an answer is as bad: the proxy may just be
+//! sending somebody else's request on it.
 use std::{
     pin::Pin,
     task::{Context, Poll},
@@ -16,8 +17,8 @@ use axum::{
 use futures_util::{Stream, StreamExt};
 use tokio::{sync::oneshot, time::timeout};
 
-use crate::routes::files::MAX_BYTES;
-
+/// More than nginx lets through (`client_max_body_size`), so that it always gets to the end.
+const MOST: usize = 28 * 1024 * 1024;
 const PATIENCE: Duration = Duration::from_secs(30);
 
 /// Hands the rest of the body back when a handler drops it.
@@ -67,7 +68,7 @@ pub async fn read_to_end(req: Request, next: Next) -> Response {
             let mut size = 0;
             while let Some(Ok(chunk)) = rest.next().await {
                 size += chunk.len();
-                if size > MAX_BYTES {
+                if size > MOST {
                     break;
                 }
             }

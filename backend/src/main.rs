@@ -67,13 +67,19 @@ async fn main() -> anyhow::Result<()> {
 
     // Auth uses a bearer header, never cookies, so a permissive CORS policy is safe.
     let app = routes::router()
-        .layer(axum::middleware::from_fn(drain::read_to_end))
         .layer(CorsLayer::permissive())
+        .layer(axum::middleware::from_fn(drain::read_to_end)) // around all that answers
         .layer(TraceLayer::new_for_http())
         .with_state(state.clone())
         .into_make_service_with_connect_info::<SocketAddr>();
 
-    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let listener = std::net::TcpListener::bind(&bind)?;
+    // Only 128 may wait to be accepted by default. When everybody reconnects at once, the system
+    // drops the others, some after they were told that they are connected.
+    let listener = socket2::Socket::from(listener);
+    listener.listen(4096)?;
+    listener.set_nonblocking(true)?;
+    let listener = tokio::net::TcpListener::from_std(listener.into())?;
     tracing::info!("listening on {bind}");
     tokio::select! {
         r = axum::serve(listener, app) => r?,

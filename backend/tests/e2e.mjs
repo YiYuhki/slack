@@ -784,16 +784,27 @@ test('floods are limited', async () => {
 
 test('one member refused in the middle of an upload hears why', async () => {
   // The proxy reports a failure of its own when the connection closes before it has sent all.
-  const answer = await new Promise((resolve, reject) => {
-    const body = Buffer.alloc(3_000_000);
-    request(`${BASE}/api/files`, {
-      method: 'POST',
-      agent: new Agent({ keepAlive: true }),
-      headers: { authorization: 'Bearer expired', 'content-length': body.length },
-    }, resolve).on('error', reject).end(body);
-  });
-  answer.destroy();
-  assert.deepEqual([answer.statusCode, answer.headers.connection], [401, undefined]);
+  const refused = async (method, path, headers, size) => {
+    const agent = new Agent({ keepAlive: true });
+    let closed = false;
+    const status = await new Promise((resolve, reject) => {
+      request(`${BASE}/api${path}`, {
+        method, agent, headers: { ...headers, 'content-length': size },
+      }, (res) => res.resume().on('end', () => resolve(res.statusCode)))
+        .on('socket', (s) => s.on('close', () => { closed = true; }))
+        .on('error', reject)
+        .end(Buffer.alloc(size));
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    agent.destroy();
+    return [status, closed];
+  };
+  const expired = { authorization: 'Bearer expired' };
+  assert.deepEqual(await refused('POST', '/files', expired, 3_000_000), [401, false]);
+  // The most that nginx.conf lets through.
+  assert.deepEqual(await refused('POST', '/files', expired, 26 * 1024 * 1024), [401, false]);
+  const preflight = { origin: 'x', 'access-control-request-method': 'PUT' };
+  assert.deepEqual(await refused('OPTIONS', '/me', preflight, 3_000_000), [200, false]);
 });
 
 test('one member uploads straight to disk, and an upload cut short leaves nothing', async () => {
