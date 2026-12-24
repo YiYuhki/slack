@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use super::{channel_access, require_admin, require_member, required};
+use super::{channel_access, heavy, require_admin, require_member, required};
 use crate::{
     auth::{throttle, AuthUser},
     clock::Moment,
@@ -127,6 +127,8 @@ pub async fn save(
     for text in [&req.base, &req.body] {
         check_size(text)?;
     }
+    // Merging takes a while, and others who save the same document wait for it.
+    let _turn = heavy().await;
     let mut tx = st.db.begin().await?;
     let old: Doc = sqlx::query_as("SELECT * FROM docs WHERE id = $1 FOR UPDATE")
         .bind(id)

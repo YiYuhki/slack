@@ -813,6 +813,24 @@ test('one member uploads straight to disk, and an upload cut short leaves nothin
   await until(() => received() === 0, 'its removal');
 });
 
+test('one member who saves a lot does not hold up the others', async () => {
+  const [channel] = await ann.api('GET', `/workspaces/${ws.id}/channels`);
+  const doc = await ann.api('POST', `/channels/${channel.id}/docs`, { title: 'busy' });
+  const lock = spawn('psql', [process.env.DATABASE_URL, '-qAtc',
+    `SELECT id FROM docs WHERE id = '${doc.id}' FOR UPDATE; SELECT pg_sleep(3)`,
+    '--single-transaction']);
+  await new Promise((r) => setTimeout(r, 500));
+  const saves = Array.from({ length: 40 }, () =>
+    ann.api('PUT', `/docs/${doc.id}`, { base: '', body: 'x' }));
+  await new Promise((r) => setTimeout(r, 500));
+  const start = Date.now();
+  await bob.api('GET', '/me');
+  assert.ok(Date.now() - start < 1000, `${Date.now() - start} ms`);
+  assert.equal(lock.exitCode, null, 'the document was still locked');
+  await Promise.all(saves);
+  await ann.api('DELETE', `/docs/${doc.id}`, undefined, 204);
+});
+
 test('every route refuses outsiders', async () => {
   const secret = await ann.api('POST', `/workspaces/${ws.id}/channels`, { name: 'guarded', private: true });
   const m = await ann.api('POST', `/channels/${secret.id}/messages`, { body: 'x' });

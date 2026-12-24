@@ -16,6 +16,7 @@ use axum::{
     Router,
 };
 use sqlx::PgPool;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::{
@@ -141,6 +142,14 @@ pub fn router() -> Router<AppState> {
         .route("/health", get(|| async { "ok" }))
         .route("/ws", get(live::handler))
         .nest("/api", api)
+}
+
+/// For what takes the database long. Few at once: one person's flood of searches would otherwise
+/// hold every connection of the pool, and everybody else would wait.
+static HEAVY: Semaphore = Semaphore::const_new(5);
+
+async fn heavy() -> SemaphorePermit<'static> {
+    HEAVY.acquire().await.expect("is never closed")
 }
 
 /// Trims `value` and checks it is 1..=max characters.

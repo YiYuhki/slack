@@ -12,7 +12,8 @@ use sqlx::{PgConnection, PgPool, QueryBuilder};
 use uuid::Uuid;
 
 use super::{
-    channel_access, files, integrations, require_admin, require_member, require_workspace, required,
+    channel_access, files, heavy, integrations, require_admin, require_member, require_workspace,
+    required,
 };
 use crate::{
     auth::{throttle, AuthUser},
@@ -975,6 +976,7 @@ async fn collect(
     filter: &str,
 ) -> AppResult<Json<Vec<Message>>> {
     require_workspace(&st.db, ws, user).await?;
+    let _turn = heavy().await;
     let sql = format!(
         "{COLLECT} AND {filter} AND ($3::timestamptz IS NULL OR m.{by} < $3)
          ORDER BY m.{by} DESC LIMIT 100"
@@ -1040,6 +1042,7 @@ pub async fn matches(
     user: Uuid,
     req: &Search,
 ) -> AppResult<Vec<(Uuid, Moment)>> {
+    let _turn = heavy().await;
     let q = req.q.trim();
     let pattern = (!q.is_empty()).then(|| format!("%{}%", escape_like(q)));
     let in_files = "EXISTS (SELECT 1 FROM files f WHERE f.message_id = m.id";
