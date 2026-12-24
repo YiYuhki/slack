@@ -26,4 +26,24 @@ void main() {
     live.close();
     await server.close(force: true);
   });
+
+  test('typing while the connection is down is no error', () async {
+    final server = await HttpServer.bind('127.0.0.1', 0);
+    final first = <Object?>[];
+    server.transform(WebSocketTransformer()).listen((socket) {
+      socket.listen((data) {
+        first.add(data);
+        socket.close();
+      });
+    });
+    apiBase = 'http://127.0.0.1:${server.port}';
+    final down = Completer<void>();
+    final live = Realtime(token: 't', onEvent: (_) {}, onStatus: (_) => down.complete());
+    live.send({'type': 'typing'});
+    await down.future.timeout(const Duration(seconds: 8));
+    expect(first, ['{"type":"auth","token":"t"}']);
+    live.send({'type': 'typing'});
+    live.close();
+    await server.close(force: true);
+  });
 }

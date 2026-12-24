@@ -231,7 +231,7 @@ class Realtime {
   WebSocketChannel? _socket;
   Timer? _retry, _watchdog;
   int _attempts = 0;
-  bool _closed = false;
+  bool _signedIn = false, _closed = false;
 
   void _connect() {
     final uri = Uri.parse('${apiBase.replaceFirst('http', 'ws')}/ws');
@@ -240,6 +240,7 @@ class Realtime {
     void end([Object? error]) {
       if (over || _closed) return;
       over = true;
+      _signedIn = false;
       if (error != null) debugPrint('realtime: $error');
       _watchdog?.cancel();
       socket.sink.close().ignore();
@@ -258,6 +259,7 @@ class Realtime {
     socket.ready.then((_) {
       if (over || _closed) return;
       socket.sink.add(jsonEncode({'type': 'auth', 'token': token}));
+      _signedIn = true;
     }, onError: end);
     socket.stream.listen(
       (data) {
@@ -283,7 +285,10 @@ class Realtime {
     );
   }
 
-  void send(Json event) => _socket?.sink.add(jsonEncode(event));
+  /// Lost while there is no connection. The server hangs up on anything sent before the token.
+  void send(Json event) {
+    if (_signedIn && !_closed) _socket?.sink.add(jsonEncode(event));
+  }
 
   void close() {
     _closed = true;
