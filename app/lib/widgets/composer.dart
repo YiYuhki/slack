@@ -93,6 +93,12 @@ class ComposerState extends State<Composer> {
         : Uploads();
     _uploads.addListener(_onUploads);
     _focus.onKeyEvent = _onKey;
+    if (edited != null) {
+      // `autofocus` does nothing while another field, such as the one below, has the focus.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _focus.requestFocus();
+      });
+    }
     _stopListening = listenForPastedFiles((files) {
       if (_focus.hasFocus) addFiles(files);
     });
@@ -406,7 +412,6 @@ class ComposerState extends State<Composer> {
               TextField(
                 controller: _text,
                 focusNode: _focus,
-                autofocus: editing,
                 minLines: 1,
                 maxLines: 10,
                 keyboardType: TextInputType.multiline,

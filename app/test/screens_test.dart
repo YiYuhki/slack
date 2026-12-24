@@ -13,6 +13,7 @@ import 'package:maru/store.dart';
 import 'package:maru/widgets/composer.dart';
 import 'package:maru/widgets/dialogs.dart';
 import 'package:maru/widgets/emoji_picker.dart';
+import 'package:maru/widgets/message_tile.dart';
 import 'package:maru/widgets/poll.dart';
 import 'package:maru/widgets/search.dart';
 import 'package:maru/widgets/settings.dart';
@@ -184,6 +185,31 @@ void main() {
     expect(store.uploads['c1|null']!.files.single.file!.id, 'f9');
     await _close(tester, store);
     expect(store.uploads, isEmpty);
+  });
+
+  testWidgets('editing a message puts the cursor in it', (tester) async {
+    final store = await _open(
+      tester,
+      const Size(390, 800),
+      (req) async => req.url.queryParameters.containsKey('before')
+          ? _json([])
+          : await fakeServer(req),
+    );
+    store.openChannel('c1');
+    await _settle(tester);
+    // As after sending a message, when the cursor is still below.
+    await tester.tap(find.byType(TextField).last);
+    await _settle(tester);
+    await tester.longPress(find.text('메시지 48', findRichText: true));
+    await _settle(tester);
+    await tester.tap(find.text('편집'));
+    await _settle(tester);
+    final edited = find.descendant(
+      of: find.byType(MessageTile),
+      matching: find.byType(TextField),
+    );
+    expect(tester.widget<TextField>(edited).focusNode!.hasFocus, isTrue);
+    await _close(tester, store);
   });
 
   testWidgets('a long draft and mentions fit a phone on its side', (tester) async {
